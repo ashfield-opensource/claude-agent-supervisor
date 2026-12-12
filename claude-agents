@@ -80,6 +80,7 @@ RC_ACTIVE = "/remote-control is active"
 RC_RETRY_S = 120  # between two /remote-control typed into one session, if one didn't take
 NOT_ANSWERING_S = 900  # a message queued this long and unread: say so
 RC_CONFIRM_S = 15  # Remote Control must read as down on two checks this far apart
+RC_START_S = 180  # a process this old with no Remote Control record of its own never started it
 
 
 def _home() -> Path:
@@ -1075,7 +1076,12 @@ class Supervisor:
         if live.get("status") != "idle" or now < self.rc_typed.get(agent.sid, -RC_RETRY_S) + RC_RETRY_S:
             return
         since = int(live.get("startedAt") or 0)
-        if not since or not rc_lost_record(agent.real, agent.sid, since):
+        # Down: disconnected since this process started, or never up in it
+        # (an account dialog answered by hand leaves it unstarted, and no
+        # "disconnected" record is ever written).
+        if not since or not (rc_lost_record(agent.real, agent.sid, since) or (
+                time.time() * 1000 - since > RC_START_S * 1000
+                and not rc_active_record(agent.real, agent.sid, since))):
             self.rc_seen.pop(agent.sid, None)
             return
         # Down on two checks RC_CONFIRM_S apart, and never typed into an open dialog.
@@ -1086,7 +1092,7 @@ class Supervisor:
         self.rc_typed[agent.sid] = now
         tmux("send-keys", "-t", f"={agent.sid}:", "-l", "/remote-control")
         tmux("send-keys", "-t", f"={agent.sid}:", "Enter")
-        log(f"{agent.name}: Remote Control was disconnected; typed /remote-control")
+        log(f"{agent.name}: Remote Control was down; typed /remote-control")
 
     def run(self) -> None:
         write_tmux_conf()
@@ -1311,6 +1317,14 @@ def cmd_list(cfg: Config, _args) -> None:
             link = links[-1] if links else ""
         where = f"{a.worktree} -> {a.real}" if a.worktree.is_symlink() else str(a.real)
         print(f"{a.name:20} {status:12} {a.sid}  {link}\n{'':20} {where}")
+    last = read_json(state_dir() / LAST_SWITCH_FILE)
+    if last.get("agents"):
+        kinds = last["agents"]
+        back = sum(1 for k in kinds.values() if str(k).startswith("back"))
+        print(f"last account switch: {last.get('at', '?')}, {back} of {len(kinds)} back")
+        for n, k in kinds.items():
+            if not str(k).startswith("back"):
+                print(f"  {n}: {k}")
 
 
 def cmd_attach(cfg: Config, args) -> None:
@@ -1722,7 +1736,9 @@ def cmd_auth(cfg: Config, args) -> None:
             return
         mark_switching(True)  # afresh: a login by hand may have taken a while
         copies: list = []
-        lines, ok = settle(resumed, copied=copies)
+        kinds: list = []
+        lines, ok = settle(resumed, copied=copies, kinds=kinds)
+        report_switch(cfg, kinds, ok)
     finally:
         mark_switching(False)
     for b, old in copies:
@@ -1916,7 +1932,8 @@ def _keys(sid: str, *keys: str, literal: bool = False) -> None:
 
 def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
            clock=time.monotonic, sleep=time.sleep,
-           copied: list | None = None) -> tuple[list[str], bool]:
+           copied: list | None = None,
+           kinds: list | None = None) -> tuple[list[str], bool]:
     """After `auth`'s switch, until each agent is back at work with remote
     control or ``wait`` runs out: answer the account dialog with "don't ask
     again" (only here, inside the switch), confirm it, discard an unsent
@@ -1927,7 +1944,8 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
     it (`take_copy`) and the supervisor resumes the copy. Without either
     choice, the agent is stopped and left for a person. Returns (one line
     per agent, all back). Each agent moved onto a copy is added to
-    ``copied`` as (its new Agent, its old session ID)."""
+    ``copied`` as (its new Agent, its old session ID), and each agent's
+    outcome, in `switch_kind`'s fixed words, to ``kinds`` as (name, kind)."""
     agents = list(agents)
     st = {a.sid: {"tries": 0, "moves": 0, "restarted": False, "done": None, "before": None,
                   "copied": None} for a in agents}
@@ -2029,7 +2047,57 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
             what += (f"; carries on as a copy of {v['copied']}, under a new session ID "
                      "and so a new XMPP address")
         lines.append(f"{a.name} ({a.sid}): remote control {rc}; {what}")
+        if kinds is not None:
+            kinds.append((a.name, switch_kind(v["done"], screen(a.sid) if p and not p.dead
+                                              else None, copied=bool(v["copied"]))))
     return lines, ok
+
+
+def switch_kind(done: str | None, text: str | None, copied: bool = False) -> str:
+    """An agent's outcome after a switch in fixed words only, never screen
+    text, so it can go wherever the alert goes: back, stuck: <kind> or
+    stopped: <reason>."""
+    if done is not None and not done.startswith("stopped"):
+        return "back, on a copy" if copied else "back"
+    if done is not None:
+        return ("stopped: copy-failed" if "failed" in done else
+                "stopped: cursor" if "couldn't move" in done else "stopped: no-choice")
+    if text is None:
+        return "stuck: not-running"
+    if account_dialog(text) is not None:
+        return "stuck: account-dialog"
+    if confirm_dialog(text):
+        return "stuck: confirmation"
+    if feedback_draft(text):
+        return "stuck: feedback-draft"
+    if waiting_prompt(text):
+        return "stuck: dialog"
+    if _unread_dialog(text) != "a screen with no remote control":
+        return "stuck: unread-account-dialog"
+    return "stuck: no-remote-control"
+
+
+LAST_SWITCH_FILE = "last-switch.json"
+
+
+def report_switch(cfg: Config, kinds: list, ok: bool) -> None:
+    """Record a switch's outcome in the state directory (`list` shows it)
+    and send it through AGENTS_ALERT_CMD as event `switch`: one line when
+    every agent came back, else one per agent. Fixed words only."""
+    back = sum(1 for _, k in kinds if k.startswith("back"))
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        state_dir().mkdir(parents=True, exist_ok=True)
+        _write_600(state_dir() / LAST_SWITCH_FILE,
+                   {"at": at, "ok": ok, "agents": dict(kinds)})
+    except OSError as exc:
+        log(f"couldn't record the switch: {exc}")
+    head = f"account switch on {cfg.host} at {at}: {back} of {len(kinds)} back"
+    if ok:
+        send_alert(cfg, None, "switch", head)
+    else:
+        send_alert(cfg, None, "switch", "\n".join(
+            [head + "; needs a hand"] + [f"{n}: {k}" for n, k in kinds]))
 
 
 def _unread_dialog(text: str) -> str:

@@ -298,6 +298,49 @@ def test_a_disconnected_idle_session_gets_remote_control_typed(home: Path, monke
     assert no_tmux.count(typed) == 1  # reconnected: nothing to do
 
 
+def test_remote_control_that_never_came_up_is_typed(home: Path, monkeypatch, no_tmux) -> None:
+    """An account dialog answered by hand leaves Remote Control unstarted,
+    with no "disconnected" record: after RC_START_S it counts as down."""
+    a = _agent(home, "reviewer")
+    started = time.time() - 60
+    live = {"sessionId": a.sid, "name": "reviewer", "status": "idle",
+            "startedAt": int(started * 1000)}
+    monkeypatch.setattr(ca, "live_session", lambda pid: live)
+    monkeypatch.setattr(ca, "screen", lambda name: "")
+    clock = [1000.0]
+    monkeypatch.setattr(ca.time, "monotonic", lambda: clock[0])
+    _record(a, _rc("/remote-control is active", started - 3600))  # the previous process's
+    sup = ca.Supervisor(_cfg(home))
+    typed = ("send-keys", "-t", f"={a.sid}:", "-l", "/remote-control")
+    for _ in range(2):
+        sup._follow(a, ca.Pane(False, 1, ""))
+        clock[0] += ca.RC_CONFIRM_S
+    assert typed not in no_tmux  # too soon: it may still be starting
+    live["startedAt"] = int((time.time() - ca.RC_START_S - 5) * 1000)
+    for _ in range(2):
+        sup._follow(a, ca.Pane(False, 1, ""))
+        clock[0] += ca.RC_CONFIRM_S
+    assert no_tmux.count(typed) == 1
+
+
+def test_remote_control_up_in_this_process_is_left_alone(home: Path, monkeypatch,
+                                                        no_tmux) -> None:
+    a = _agent(home, "reviewer")
+    started = time.time() - ca.RC_START_S - 60
+    live = {"sessionId": a.sid, "name": "reviewer", "status": "idle",
+            "startedAt": int(started * 1000)}
+    monkeypatch.setattr(ca, "live_session", lambda pid: live)
+    monkeypatch.setattr(ca, "screen", lambda name: "")
+    clock = [1000.0]
+    monkeypatch.setattr(ca.time, "monotonic", lambda: clock[0])
+    _record(a, _rc("/remote-control is active", started + 5))
+    sup = ca.Supervisor(_cfg(home))
+    for _ in range(3):
+        sup._follow(a, ca.Pane(False, 1, ""))
+        clock[0] += ca.RC_CONFIRM_S
+    assert not any(c[:1] == ("send-keys",) for c in no_tmux)
+
+
 def test_remote_control_is_never_typed_into_a_dialog(home: Path, monkeypatch, no_tmux) -> None:
     a = _agent(home, "reviewer")
     started = time.time() - 100
@@ -1457,8 +1500,9 @@ def test_auth_alerts_for_each_agent_moved_onto_a_copy(auth_home: Path, monkeypat
         return [], True
     monkeypatch.setattr(ca, "settle", settle)
     ca.cmd_auth(cfg, _args(name="second"))
-    [(event, text)] = alerts.sent
+    [(event, text)] = [x for x in alerts.sent if x[0] != "switch"]
     assert event == "session-copied"
+    assert [e for e, _ in alerts.sent].count("switch") == 1
     assert f"session {a.sid} is now {new.sid}" in text and "XMPP address" in text
 
 
@@ -2126,3 +2170,59 @@ def test_an_unnumbered_permission_dialog_counts_as_waiting() -> None:
             "  Enter to confirm · Esc to exit\n")
     assert "rm -rf build" in ca.waiting_prompt(text)
     assert ca.waiting_prompt("⏺ done\n\n> \n  ? for shortcuts\n") is None
+
+
+# --- reporting a switch --------------------------------------------------------------
+
+
+def test_switch_kind_uses_fixed_words_only() -> None:
+    assert ca.switch_kind("back at work, woken", None) == "back"
+    assert ca.switch_kind("back at work, woken", None, copied=True) == "back, on a copy"
+    assert ca.switch_kind("stopped: moving it to its copy x failed (e)", None) == "stopped: copy-failed"
+    assert ca.switch_kind("stopped: couldn't move the confirmation's cursor", None) == "stopped: cursor"
+    assert ca.switch_kind("stopped: Claude Code's account dialog offers neither", None) == \
+        "stopped: no-choice"
+    assert ca.switch_kind(None, None) == "stuck: not-running"
+    assert ca.switch_kind(None, LOWER_DIALOG) == "stuck: account-dialog"
+    odd = LOWER_DIALOG.replace("enter to confirm · esc to exit", "⏎ pick one")
+    assert ca.switch_kind(None, odd) == "stuck: unread-account-dialog"
+    assert ca.switch_kind(None, "⏺ working\n\n> \n  ? for shortcuts\n") == "stuck: no-remote-control"
+    secret = " Allow this command?\n  cat ~/private/plan.md\n ❯ 1. Yes\n   2. No\n Esc to cancel\n"
+    assert ca.switch_kind(None, secret) == "stuck: dialog"   # the screen's text never appears
+
+
+def test_settle_reports_each_agents_kind(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    panes = _Panes(monkeypatch, {a.sid: [LOWER_DIALOG, _cursor_on(LOWER_DIALOG, "Continue, and"),
+                                         "> \n", BACK]})
+    kinds: list = []
+    ca.settle([a], clock=panes.clock, sleep=panes.sleep, kinds=kinds)
+    assert kinds == [("Builder", "back")]
+
+
+def test_a_failed_switch_is_recorded_alerted_and_listed(home: Path, monkeypatch, capsys) -> None:
+    cfg = _cfg(home, alert_cmd="true", host="host1")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    ca.report_switch(cfg, [("A", "back"), ("B", "stuck: account-dialog")], ok=False)
+    event, text = alerts.sent[0]
+    assert event == "switch"
+    assert "1 of 2 back; needs a hand" in text and "B: stuck: account-dialog" in text
+    rec = ca.read_json(ca.state_dir() / ca.LAST_SWITCH_FILE)
+    assert rec["ok"] is False and rec["agents"] == {"A": "back", "B": "stuck: account-dialog"}
+    assert (ca.state_dir() / ca.LAST_SWITCH_FILE).stat().st_mode & 0o777 == 0o600
+    ca.create(cfg, "A")
+    monkeypatch.setattr(ca, "pane", lambda sid: None)
+    ca.cmd_list(cfg, None)
+    out = capsys.readouterr().out
+    assert "1 of 2 back" in out and "  B: stuck: account-dialog" in out
+
+
+def test_a_clean_switch_alerts_one_line(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home, alert_cmd="true", host="host1")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    ca.report_switch(cfg, [("A", "back"), ("B", "back")], ok=True)
+    assert alerts.sent == [("switch", alerts.sent[0][1])]
+    assert "2 of 2 back" in alerts.sent[0][1] and "\n" not in alerts.sent[0][1]

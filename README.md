@@ -128,6 +128,18 @@ more when the dialog goes. The command decides where alerts go: chat, mail, a
 push service (`config.example.env` sends them to a chat room). Answer the
 dialog with `claude-agents attach AGENT`.
 
+**After an account switch.** `auth` records each agent's outcome in
+`last-switch.json` in the state directory, shows it at the end of
+`claude-agents list`, and runs the alert command once (`$ALERT_EVENT`
+`switch`). It sends one line when every agent came back, and otherwise one
+line per agent. Each outcome is one of a fixed set of words, never screen
+text: `back`, `back, on a copy`, `stuck: account-dialog`, `stuck:
+confirmation`, `stuck: feedback-draft`, `stuck: dialog`, `stuck:
+unread-account-dialog`, `stuck: no-remote-control`, `stuck: not-running`,
+`stopped: no-choice`, `stopped: cursor` or `stopped: copy-failed`. So the
+alert can go to whoever looks after the supervisor without carrying the
+agents' work.
+
 **Not answering.** An agent out of credit, or at a dialog the screen check
 missed, goes on taking messages into its queue and never reads them. When an
 idle agent's transcript has ended in a queued, unread message for 15 minutes,
@@ -160,7 +172,10 @@ with "Remote Control disconnected … run /remote-control". The supervisor
 reads that from the session's transcript, not its screen: a resumed session
 repaints an old "disconnected" line before its new connection is up, and the
 transcript carries a time, so only a record written since this process
-started counts. Once the agent is idle, Remote Control has read as down on two
+started counts. Remote Control that never came up in this process counts
+as down too, once the process is 3 minutes old with no "active" record of its
+own: an account dialog answered by hand leaves it unstarted, and writes no
+"disconnected" line. Once the agent is idle, Remote Control has read as down on two
 checks 15 seconds apart, and no dialog is open, it types `/remote-control` for
 it (at most every 2 minutes per agent), which reconnects it to the account now
 logged in.
