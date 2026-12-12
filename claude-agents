@@ -680,7 +680,8 @@ def start(agent: Agent, cfg: Config) -> None:
 _CHOICE = re.compile(r"^\s*(?:[❯>]\s*1\.\s|❯\s*[^\s\d])")
 _CURSOR = re.compile(r"^\s*[❯>]\s*\S")
 _NUMBERED = re.compile(r"^\W*(\d)\.\s")
-_FOOTER = re.compile(r"Esc to cancel|Enter to confirm|Esc to exit")
+# Case-insensitive: Claude Code 2.1.33x writes "enter to confirm · esc to exit".
+_FOOTER = re.compile(r"Esc to cancel|Enter to confirm|Esc to exit", re.IGNORECASE)
 _PROMPT = re.compile(r"^\s*(>|❯)(\s|$)|for shortcuts")
 # Claude Code draws the line above a dialog as ─ or ━, and in 2.1.33x
 # sometimes as ▔ (upper one-eighth block).
@@ -2023,12 +2024,25 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
         if what is None:
             text = screen(a.sid) if p and not p.dead else None
             what = ("not running" if text is None else
-                    f"stuck at: {waiting_prompt(text) or 'a screen with no remote control'}")
+                    f"stuck at: {waiting_prompt(text) or _unread_dialog(text)}")
         if v["copied"]:
             what += (f"; carries on as a copy of {v['copied']}, under a new session ID "
                      "and so a new XMPP address")
         lines.append(f"{a.name} ({a.sid}): remote control {rc}; {what}")
     return lines, ok
+
+
+def _unread_dialog(text: str) -> str:
+    """What to call a screen settle found nothing it knows on. The account
+    dialog's title near the bottom, with no prompt below it, is named as
+    such: its layout has changed before (numbers, the rule, the footer's
+    case), and "no remote control" hid that each time."""
+    tail = text.rstrip().splitlines()[-20:]
+    at = next((i for i in range(len(tail) - 1, -1, -1) if ACCOUNT_DIALOG in tail[i]), None)
+    if at is not None and not any(_PROMPT.match(line) and not _CHOICE.match(line)
+                                  for line in tail[at:]):
+        return "an account dialog it couldn't read (a new layout? nothing was typed)"
+    return "a screen with no remote control"
 
 
 def _sessions(real: Path) -> set[str]:

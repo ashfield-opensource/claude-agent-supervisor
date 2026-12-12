@@ -1977,6 +1977,52 @@ NEW_NO_DONT_ASK = NEW_DIALOG.replace(
     "    Continue, and don't ask again for old@example.com → new@example.com\n", "")
 
 
+# Claude Code 2.1.33x: a ▔ rule, and the footer in lower case.
+LOWER_DIALOG = ("← xmpp: someone in a room: From: someone 21:44:45Z…\n"
+                "  ⎿  You've hit your org's monthly spend limit\n\n"
+                + "▔" * 60 + "\n"
+                "  This session belongs to another account\n\n"
+                "  Started as    old@example.com (Org)\n"
+                "  Logged in as  new@example.com (Org)\n\n"
+                "  ❯ Exit Claude Code\n"
+                "    Change login\n"
+                "    Copy to new@example.com (Org) and continue\n"
+                "    Continue, and don't ask again for old@example.com (Org) → "
+                "new@example.com (Org)\n\n\n"
+                "  enter to confirm · esc to exit\n")
+
+
+def test_the_account_dialog_with_a_lower_case_footer_is_seen() -> None:
+    block = ca.account_dialog(LOWER_DIALOG)
+    assert block is not None and block[0] == "This session belongs to another account"
+    assert block[ca._choice(block, ca.DONT_ASK)].startswith("Continue, and don't ask again")
+
+
+def test_settle_answers_the_dialog_with_a_lower_case_footer(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    at_dont_ask = _cursor_on(LOWER_DIALOG, "Continue, and")
+    panes = _Panes(monkeypatch, {a.sid: [LOWER_DIALOG, at_dont_ask, "> \n", BACK]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok, lines
+    assert [k for _, k in panes.keys][:2] == [("Down", "Down", "Down"), ("Enter",)]
+    assert panes.stopped == [a.sid]
+    assert lines == [f"Builder ({a.sid}): remote control yes; back at work, woken"]
+
+
+def test_settle_names_an_account_dialog_it_cant_read(home: Path, monkeypatch) -> None:
+    """A dialog shape not seen before is reported as the account dialog,
+    not as "a screen with no remote control", and gets no keystroke."""
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    odd = LOWER_DIALOG.replace("enter to confirm · esc to exit", "⏎ pick one")
+    panes = _Panes(monkeypatch, {a.sid: [odd]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert not ok
+    assert panes.keys == []
+    assert "an account dialog it couldn't read" in lines[0]
+
+
 def test_the_unnumbered_account_dialog_is_seen_and_its_choices_found() -> None:
     block = ca.account_dialog(NEW_DIALOG)
     assert block is not None and block[0] == "This session belongs to another account"
