@@ -682,8 +682,14 @@ def start(agent: Agent, cfg: Config) -> None:
 _CHOICE = re.compile(r"^\s*(?:[❯>]\s*1\.\s|❯\s*[^\s\d])")
 _CURSOR = re.compile(r"^\s*[❯>]\s*\S")
 _NUMBERED = re.compile(r"^\W*(\d)\.\s")
-# Case-insensitive: Claude Code 2.1.33x writes "enter to confirm · esc to exit".
-_FOOTER = re.compile(r"Esc to cancel|Enter to confirm|Esc to exit", re.IGNORECASE)
+# Case-insensitive: Claude Code 2.1.33x writes "enter to confirm · esc to exit",
+# and 2.1.346's Remote Control panel "esc to close". Any "esc/enter to <verb>"
+# is a footer, not a list of the verbs seen so far: each new one hid a dialog
+# (#23, #27, #36, the Remote Control panel) until it was added. Not tab: the
+# idle status line says "shift+tab to cycle", and with text in the prompt
+# (a "❯ text" line, like a choice) an idle screen would read as a dialog. Nor
+# "esc to interrupt": a working session's status, never a dialog's footer.
+_FOOTER = re.compile(r"(?<![\w+])(?:esc|enter)\s+to\s+(?!interrupt\b)[a-z]+", re.IGNORECASE)
 _PROMPT = re.compile(r"^\s*(>|❯)(\s|$)|for shortcuts")
 # Claude Code draws the line above a dialog as ─ or ━, and in 2.1.33x
 # sometimes as ▔ (upper one-eighth block).
@@ -770,7 +776,26 @@ def rc_active_record(real: Path, session: str, since_ms: float) -> bool:
             except (KeyError, ValueError):
                 return False
             return ts * 1000 > since_ms
-    return False
+    # No Remote Control record in the tail. That says "never up" only if the
+    # tail reaches back to the process's start: a busy agent writes more than
+    # the tail holds within hours (a 4 GB transcript lost its 6-second-old
+    # "active" line that way, and the session was typed into every idle).
+    return not _tail_reaches(tail, since_ms)
+
+
+def _tail_reaches(tail: list[str], since_ms: float) -> bool:
+    """Whether the first timestamped record in ``tail`` is no later than
+    since_ms, i.e. the tail covers everything written since then."""
+    for line in tail:
+        m = re.search(r'"timestamp":\s*"([^"]+)"', line)
+        if not m:
+            continue
+        try:
+            ts = datetime.datetime.fromisoformat(m.group(1).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+        return ts * 1000 <= since_ms
+    return True
 
 
 def unanswered_since(real: Path, session: str) -> float | None:
@@ -791,6 +816,8 @@ def unanswered_since(real: Path, session: str) -> float | None:
             d = json.loads(line)
         except ValueError:
             continue
+        if d.get("type") == "system":
+            continue  # a status line (Remote Control's, say) reads nothing from the queue
         if d.get("type") != "queue-operation" or d.get("operation") != "enqueue":
             break
         try:
@@ -890,6 +917,7 @@ class Supervisor:
         self.rc_seen: dict[str, float] = {}  # first check that read Remote Control as down
         self.not_answering: set[str] = set()  # agents alerted as not answering
         self.account_held: set[str] = set()  # agents held for a moved account
+        self.rc_up: dict[str, int] = {}  # startedAt of a process seen with Remote Control up
         self.stopping = False
         self.usage_watch = UsageWatch(cfg)
 
@@ -927,6 +955,7 @@ class Supervisor:
             if p and not p.dead:
                 if self._account_dialog(agent):
                     continue
+                self._close_rc_panel(agent, p)
                 self._follow(agent, p)
                 continue
             if p and p.dead and sid in self.started_at:
@@ -983,6 +1012,20 @@ class Supervisor:
                        f"{agent.name} on {self.cfg.host} met Claude Code's \"belongs to another "
                        "account\" dialog outside `claude-agents auth`; stopped, not answered")
         return True
+
+    def _close_rc_panel(self, agent: Agent, p: Pane) -> None:
+        """Close Claude Code's Remote Control panel with Esc. It only reports
+        (Esc changes nothing), but while it is open the session reads none
+        of its queue. Its being there shows Remote Control is up in this
+        process, so `_reconnect` stops typing /remote-control, which is what
+        opens it in a session that is already connected."""
+        if switching_since() is not None or rc_panel(screen(agent.sid)) is None:
+            return
+        started = int(live_session(p.pid).get("startedAt") or 0)
+        if started:
+            self.rc_up[agent.sid] = started
+        _keys(agent.sid, "Escape")
+        log(f"{agent.name}: closed Claude Code's Remote Control panel (Esc)")
 
     def _unanswered(self, agent: Agent, live: bool) -> None:
         """Alert once when a message has sat unread in an idle agent's queue
@@ -1080,8 +1123,12 @@ class Supervisor:
         # Down: disconnected since this process started, or never up in it
         # (an account dialog answered by hand leaves it unstarted, and no
         # "disconnected" record is ever written).
+        # "Never up" can't be read from the record alone: a Claude Code that
+        # writes no "active" line when it connects would be typed into for
+        # ever. The panel /remote-control opened says it is up (rc_up).
         if not since or not (rc_lost_record(agent.real, agent.sid, since) or (
                 time.time() * 1000 - since > RC_START_S * 1000
+                and self.rc_up.get(agent.sid) != since
                 and not rc_active_record(agent.real, agent.sid, since))):
             self.rc_seen.pop(agent.sid, None)
             return
@@ -1924,6 +1971,22 @@ def account_dialog(text: str | None) -> list[str] | None:
     title = next((line for line in block or () if not _CHOICE.match(line)
                   and not re.match(r"^\d+\.\s", line)), "")
     return block if title.startswith(ACCOUNT_DIALOG) else None
+
+
+RC_PANEL = ("Disconnect this session", "Show QR code")
+
+
+def rc_panel(text: str | None) -> list[str] | None:
+    """The dialog block when it is Claude Code's Remote Control panel (what
+    `/remote-control` shows in a session already connected: "This session is
+    available in the Claude mobile app…", Disconnect this session / Show QR
+    code / Continue, "esc to close"). It only reports, so Esc closes it with
+    nothing changed, and while it is open the session reads nothing."""
+    block = dialog_block(text)
+    if not block:
+        return None
+    lines = [line.lstrip("❯> ").strip() for line in block]
+    return block if all(any(line.startswith(c) for line in lines) for c in RC_PANEL) else None
 
 
 def confirm_dialog(text: str | None) -> list[str] | None:

@@ -2226,3 +2226,125 @@ def test_a_clean_switch_alerts_one_line(home: Path, monkeypatch) -> None:
     ca.report_switch(cfg, [("A", "back"), ("B", "back")], ok=True)
     assert alerts.sent == [("switch", alerts.sent[0][1])]
     assert "2 of 2 back" in alerts.sent[0][1] and "\n" not in alerts.sent[0][1]
+
+
+# Claude Code 2.1.346's Remote Control panel, as a stuck agent's screen showed
+# it (12-13): what /remote-control draws in a session already connected.
+RC_PANEL_SCREEN = ("● Done.\n\n"
+                   "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n"
+                   "  Remote Control\n"
+                   "  This session is available in the Claude mobile app and at\n"
+                   "  https://claude.ai/code/session_01AbCdEf\n"
+                   "    Disconnect this session\n"
+                   "    Show QR code\n"
+                   "  ❯ Continue\n"
+                   "  esc to close\n")
+
+
+def test_the_remote_control_panel_is_a_dialog_and_is_named() -> None:
+    assert ca.waiting_prompt(RC_PANEL_SCREEN)  # its footer used to hide it
+    assert ca.rc_panel(RC_PANEL_SCREEN)
+    assert ca.account_dialog(RC_PANEL_SCREEN) is None
+    # Quoted in the conversation, with the prompt below, it isn't one.
+    assert ca.rc_panel(RC_PANEL_SCREEN + "\n────────────\n❯ \n  ? for shortcuts\n") is None
+    # A dialog with only one of its choices isn't it either.
+    assert ca.rc_panel(RC_PANEL_SCREEN.replace("Show QR code", "Show the code")) is None
+
+
+def test_any_key_to_verb_footer_is_a_footer() -> None:
+    for footer in ("esc to close", "Esc to dismiss", "enter to select · esc to go back",
+                   "Esc to cancel · Tab to amend"):
+        screen = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n  A question\n  ❯ Yes\n    No\n  " + footer + "\n"
+        assert ca.dialog_block(screen), footer
+
+
+@pytest.mark.parametrize("status", [
+    "  ⏵⏵ auto mode on (shift+tab to cycle)",
+    "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt",
+    "  Tab to cycle",
+    "  shift+enter to add a newline",
+])
+def test_an_idle_or_working_screen_with_text_in_the_prompt_is_not_a_dialog(status) -> None:
+    """The prompt's "❯ text" line looks like a choice, and the status line
+    below it like a footer: neither makes the screen a dialog."""
+    screen = IDLE.replace("❯ \n", "❯ a message being typed\n").replace(
+        "  ⏵⏵ auto mode on (shift+tab to cycle)", status)
+    assert ca.dialog_block(screen) is None
+    assert ca.waiting_prompt(screen) is None
+    working = ("✻ Thinking… (esc to interrupt)\n" + screen)
+    assert ca.dialog_block(working) is None
+
+
+def test_the_remote_control_panel_is_closed_with_esc(home: Path, monkeypatch, no_tmux) -> None:
+    a = _agent(home, "reviewer")
+    started = int((time.time() - 3600) * 1000)
+    monkeypatch.setattr(ca, "live_session", lambda pid: {"sessionId": a.sid, "status": "idle",
+                                                        "startedAt": started})
+    shown = [RC_PANEL_SCREEN]
+    monkeypatch.setattr(ca, "screen", lambda name: shown[0])
+    sup = ca.Supervisor(_cfg(home))
+    esc = ("send-keys", "-t", f"={a.sid}:", "Escape")
+    sup._close_rc_panel(a, ca.Pane(False, 1, ""))
+    assert no_tmux.count(esc) == 1
+    assert sup.rc_up[a.sid] == started  # the panel says Remote Control is up
+    shown[0] = "● Done.\n────────\n❯ \n  ? for shortcuts\n"
+    sup._close_rc_panel(a, ca.Pane(False, 1, ""))
+    assert no_tmux.count(esc) == 1  # nothing else is ever pressed
+    shown[0] = RC_PANEL_SCREEN
+    (ca.state_dir()).mkdir(parents=True, exist_ok=True)
+    ca.mark_switching(True)
+    sup._close_rc_panel(a, ca.Pane(False, 1, ""))
+    assert no_tmux.count(esc) == 1  # `auth`'s settle owns the screens during a switch
+
+
+def test_an_active_record_older_than_the_tail_is_not_never_up(home: Path, monkeypatch) -> None:
+    """A 4 GB transcript's only "active" line, written 6 s after the start,
+    was out of the 2 MB tail hours later: Remote Control read as never up,
+    and /remote-control (which opens the panel) was typed at every idle."""
+    a = _agent(home, "reviewer")
+    started = time.time() - 7200
+    since_ms = int(started * 1000)
+    # The tail holds only records written well after the start, none about RC.
+    _record(a, *({"type": "user", "message": "x", "timestamp": _iso(started + 3000 + i)}
+                 for i in range(3)))
+    lines = (ca.project_dir(a.real) / f"{a.sid}.jsonl").read_text().splitlines()
+    assert not ca._tail_reaches(lines, since_ms)
+    assert ca.rc_active_record(a.real, a.sid, since_ms)  # unknown, so not "down"
+    # Once the tail reaches back past the start, no record does mean never up.
+    f = ca.project_dir(a.real) / f"{a.sid}.jsonl"
+    f.write_text(json.dumps({"type": "user", "timestamp": _iso(started - 10)}) + "\n"
+                 + f.read_text())
+    assert not ca.rc_active_record(a.real, a.sid, since_ms)
+
+
+def test_a_session_seen_with_the_panel_is_not_typed_into(home: Path, monkeypatch,
+                                                         no_tmux) -> None:
+    a = _agent(home, "reviewer")
+    started = time.time() - ca.RC_START_S - 60
+    live = {"sessionId": a.sid, "name": "reviewer", "status": "idle",
+            "startedAt": int(started * 1000)}
+    monkeypatch.setattr(ca, "live_session", lambda pid: live)
+    monkeypatch.setattr(ca, "screen", lambda name: "")
+    clock = [1000.0]
+    monkeypatch.setattr(ca.time, "monotonic", lambda: clock[0])
+    _record(a, {"type": "user", "timestamp": _iso(started - 10)})  # tail reaches the start
+    sup = ca.Supervisor(_cfg(home))
+    sup.rc_up[a.sid] = live["startedAt"]
+    typed = ("send-keys", "-t", f"={a.sid}:", "-l", "/remote-control")
+    for _ in range(3):
+        sup._follow(a, ca.Pane(False, 1, ""))
+        clock[0] += ca.RC_CONFIRM_S
+    assert typed not in no_tmux
+
+
+def test_a_status_line_after_the_queue_does_not_hide_it(home: Path) -> None:
+    """Behind the Remote Control panel the transcript took system lines after
+    the queued messages, and the not-answering alert stopped seeing them."""
+    a = _agent(home, "reviewer")
+    t = time.time() - 1800
+    _record(a, {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(t)},
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(t + 60)},
+            _rc("/remote-control is active · Continue here", t + 120, subtype="bridge_status"))
+    assert ca.unanswered_since(a.real, a.sid) == pytest.approx(t, abs=1)
+    _record(a, {"type": "user", "timestamp": _iso(t + 200)})
+    assert ca.unanswered_since(a.real, a.sid) is None  # read
