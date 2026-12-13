@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""claude-agents-unstick — the only thing an operator's key may run.
+
+For an ``authorized_keys`` line of the agents' user (never root)::
+
+    restrict,command="/path/to/claude-agents-unstick" ssh-ed25519 AAAA... operator
+
+ssh puts what the operator asked for in SSH_ORIGINAL_COMMAND. This takes a
+verb from a fixed set, and an agent name where the verb needs one, and
+refuses everything else. Its output is in fixed words, so it can travel
+to whoever looks after the supervisor without carrying the agents' work:
+no screen text, no transcript, no file of the agents', no log line.
+
+    list            each agent: running / stopped / not running / exited,
+                    and stuck: <kind> where its screen shows a dialog
+    restart NAME    stop NAME cleanly; the supervisor resumes it
+    recover         answer the account dialogs a switch left behind
+                    (`claude-agents recover`); the keys it can send are
+                    listed there, and nothing else is typed
+    dialog NAME     the shape of the dialog at the bottom of NAME's screen:
+                    every word not in WORDS below becomes x, digits and
+                    quoted text included; case, rule glyphs, numbering and
+                    layout are kept; at most MAX_LINES lines of MAX_WIDTH
+    cron            each cron job naming a tool in TOOLS: the tool, when its
+                    log (only under ~/cron-logs) last changed, and the last
+                    status word from TOKENS in it
+
+Every use is logged, verb and time, to unstick.log in the state directory;
+restart and recover refuse if that line can't be written.
+
+These filters keep the agents' work from the key's holder. They don't keep
+the key from the agents: this file and claude-agents, which it loads, are
+the agents' user's own. So a host adds the key line only at a version its
+readers have read, and re-reads before moving to a new one.
+"""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_loader = importlib.machinery.SourceFileLoader("claude_agents", str(HERE / "claude-agents"))
+_spec = importlib.util.spec_from_loader("claude_agents", _loader)
+ca = importlib.util.module_from_spec(_spec)
+sys.modules.setdefault("claude_agents", ca)  # its dataclasses look themselves up there
+_loader.exec_module(sys.modules["claude_agents"])
+ca = sys.modules["claude_agents"]
+
+NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,48}")
+VERBS = {"list": 0, "restart": 1, "recover": 0, "dialog": 1, "cron": 0}
+MAX_LINES, MAX_WIDTH = 30, 100
+
+# The words a Claude Code dialog is made of. Anything else on its screen
+# (emails, commands, paths, codes, the agents' own words) prints as x.
+WORDS = frozenset("""
+    this session belongs to another account started as logged in exit claude code
+    change login copy and continue don't ask again for enter esc confirm cancel
+    go back under the new discard unsent feedback draft drafts to
+""".split())
+TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z']*|\d+|\S")
+
+# agent-forge's own status words, as its tools log them (a fixed set: a
+# line's other text is never printed).
+TOKENS = frozenset("""
+    SYNC-FAILED FETCH-UNAUTHENTICATED MOVED NO-CONFIG NO-TOKEN NO-REPO BAD-PIN
+    BAD-CONFIG PIN-MISMATCH LOCK-TIMEOUT REPORT-FAILED POST-FAILED EARLY-FAILED
+    GAVE-UP CLAIM-FAILED LOOKUP-FAILED HOST-FAULT CACHE-FAULT CACHE-OVER-LIMIT
+    CLOCK-SKEW AT-PIN UP-TO-DATE WOULD-INSTALL DRY-RUN MAIN-GREEN
+""".split())
+TOKEN_FIND = re.compile(r"\b(" + "|".join(sorted(TOKENS, key=len, reverse=True)) + r")\b")
+# The machinery's own tools, by name. A crontab line naming none of them is
+# not reported; a line's other words are never printed.
+TOOLS = frozenset("""
+    forge-cron-run forge-pr-check forge-merger forge-router forge-install
+    forge-flow forge-nightly forge-prune-builds forge-host-settings forge-receiver
+    forge-receiver-sweep forge-memory-sync forge-memory-trim forge-stats
+    forge-stats-watch forge-api-calls forge-queue claude-agents
+""".split())
+WORD = re.compile(r"[A-Za-z0-9_-]+")
+LOG_DIR = Path.home() / "cron-logs"
+LOG_RE = re.compile(r">>?\s*(\S+\.log)\b")
+
+
+def log_use(text: str) -> bool:
+    """Append one line to unstick.log. False if it couldn't be written:
+    the verbs that act refuse then, since the log is the record of use."""
+    try:
+        ca.state_dir().mkdir(parents=True, exist_ok=True)
+        with open(ca.state_dir() / "unstick.log", "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {text}\n")
+        return True
+    except OSError:
+        return False
+
+
+def mask(line: str) -> str:
+    """The line's shape: dialog words kept as written, anything else x."""
+    out, pos = [], 0
+    for m in TOKEN_RE.finditer(line):
+        out.append(line[pos:m.start()])
+        tok = m.group()
+        if tok[0].isalpha():
+            out.append(tok if tok.lower() in WORDS else "x")
+        elif tok.isdigit():
+            out.append("x")
+        else:
+            out.append(tok if not tok.isalnum() else "x")
+        pos = m.end()
+    out.append(line[pos:])
+    return "".join(out)[:MAX_WIDTH]
+
+
+def dialog_shape(text: str | None) -> list[str]:
+    """The bottom of the screen from the last rule down, masked; or one
+    line saying there is none."""
+    lines = (text or "").rstrip().splitlines()[-40:]
+    top = max((i for i, ln in enumerate(lines) if ca._RULE.match(ln)), default=None)
+    if top is None:
+        return [f"no dialog ({len(lines)} lines, no rule)"]
+    body = lines[top:]
+    shown = [mask(ln) for ln in body[:MAX_LINES]]
+    if len(body) > MAX_LINES:
+        shown.append(f"... {len(body) - MAX_LINES} more lines")
+    return shown
+
+
+def agent_state(a) -> str:
+    p = ca.pane(a.sid)
+    if a.meta.get("stopped"):
+        return "stopped"
+    if p is None:
+        return "not running"
+    if p.dead:
+        return "exited"
+    text = ca.screen(a.sid)
+    kind = ca.switch_kind(None, text)
+    return "running" if kind in ("stuck: no-remote-control",) else f"running, {kind}"
+
+
+def do_list(cfg) -> None:
+    for a in ca.list_agents(cfg.root):
+        print(f"{a.name}: {agent_state(a)}")
+
+
+def do_cron() -> None:
+    r = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+    if r.returncode != 0:
+        print("cron: no crontab")
+        return
+    for line in r.stdout.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        tools = [w for w in WORD.findall(line) if w in TOOLS]
+        if not tools:
+            continue
+        # forge-cron-run runs the tool named after it; report that one.
+        tool = next((t for t in tools if t != "forge-cron-run"), tools[0])
+        lm = LOG_RE.search(line)
+        path = Path(os.path.expanduser(lm.group(1).replace("$HOME", "~"))) if lm else None
+        try:
+            inside = path is not None and path.resolve().is_relative_to(LOG_DIR.resolve())
+        except OSError:
+            inside = False
+        if not inside:
+            print(f"{tool}: no log in {LOG_DIR.name}")
+            continue
+        try:
+            st = path.stat()
+            with path.open("rb") as f:
+                f.seek(max(0, st.st_size - 200_000))
+                tail = f.read().decode("utf-8", "replace")
+        except OSError:
+            print(f"{tool}: log missing")
+            continue
+        found = TOKEN_FIND.findall(tail)
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime))
+        print(f"{tool}: log changed {at}; last status {found[-1] if found else 'none'}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    if os.getuid() == 0:
+        print("claude-agents-unstick: refusing to run as root", file=sys.stderr)
+        return 2
+    raw = os.environ.get("SSH_ORIGINAL_COMMAND", "") if argv is None else " ".join(argv)
+    try:
+        words = shlex.split(raw)
+    except ValueError:
+        words = []
+    if not words or words[0] not in VERBS or len(words) != 1 + VERBS[words[0]] or (
+            VERBS[words[0]] and not NAME_RE.fullmatch(words[1])):
+        log_use("refused")
+        print("usage: list | restart NAME | recover | dialog NAME | cron", file=sys.stderr)
+        return 2
+    verb = words[0]
+    cfg = ca.load_config()
+    if VERBS[verb]:
+        names = {a.name: a for a in ca.list_agents(cfg.root)}
+        if words[1] not in names:
+            log_use(f"{verb} refused: no such agent")
+            print(f"no agent called {words[1]}", file=sys.stderr)
+            return 2
+        a = names[words[1]]
+    if not log_use(verb + (f" {words[1]}" if VERBS[verb] else "")) and verb in ("restart",
+                                                                              "recover"):
+        print("claude-agents-unstick: can't write unstick.log; refusing to act",
+              file=sys.stderr)
+        return 2
+    if verb == "list":
+        do_list(cfg)
+    elif verb == "restart":
+        ca.stop(a.sid)
+        print(f"{a.name}: stopped; the supervisor resumes it within {cfg.poll:.0f}s")
+    elif verb == "recover":
+        try:
+            ca.cmd_recover(cfg, None)
+        except SystemExit as e:
+            return 1 if e.code else 0
+    elif verb == "dialog":
+        print("\n".join(dialog_shape(ca.screen(a.sid))))
+    elif verb == "cron":
+        do_cron()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -38,6 +38,7 @@ Commands take an agent's name, its session ID, or an unambiguous ID prefix::
     claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--replace]
                                             take over a session running elsewhere
     claude-agents auth [NAME [force|delete]]
+    claude-agents recover                   answer account dialogs a switch left behind
                                             the Claude account in use; switch to NAME,
                                             or log in by hand and save it as NAME;
                                             then check every agent comes back
@@ -1398,6 +1399,36 @@ def cmd_start(cfg: Config, args) -> None:
     print(f"{a.name} will be started within {cfg.poll:.0f}s, resuming its conversation.")
 
 
+def cmd_recover(cfg: Config, _args) -> None:
+    """`recover`: finish a switch that left agents at Claude Code's account
+    dialog (or its confirmation), as `auth` would have: answer it with
+    "don't ask again" (or a copy), restart once, wake. Only agents at one
+    of those two dialogs are touched; nothing signs in, and nothing else is
+    typed. Reports in `switch_kind`'s words; exit 1 if any isn't back."""
+    stuck = []
+    for a in list_agents(cfg.root):
+        p = pane(a.sid)
+        if a.meta.get("stopped") or not p or p.dead:
+            continue
+        text = screen(a.sid)
+        if account_dialog(text) is not None or confirm_dialog(text):
+            stuck.append(a)
+    if not stuck:
+        print("recover: no agent is at the account dialog")
+        return
+    try:
+        mark_switching(True)  # so the supervisor doesn't stop them meanwhile
+        kinds: list = []
+        _lines, ok = settle(stuck, kinds=kinds)
+    finally:
+        mark_switching(False)
+    report_switch(cfg, kinds, ok, what="recover")
+    for n, k in kinds:
+        print(f"{n}: {k}")
+    if not ok:
+        sys.exit(1)
+
+
 def cmd_restart(cfg: Config, args) -> None:
     a = resolve(cfg, args.agent)
     stop(a.sid)
@@ -2080,7 +2111,7 @@ def switch_kind(done: str | None, text: str | None, copied: bool = False) -> str
 LAST_SWITCH_FILE = "last-switch.json"
 
 
-def report_switch(cfg: Config, kinds: list, ok: bool) -> None:
+def report_switch(cfg: Config, kinds: list, ok: bool, what: str = "account switch") -> None:
     """Record a switch's outcome in the state directory (`list` shows it)
     and send it through AGENTS_ALERT_CMD as event `switch`: one line when
     every agent came back, else one per agent. Fixed words only."""
@@ -2092,7 +2123,7 @@ def report_switch(cfg: Config, kinds: list, ok: bool) -> None:
                    {"at": at, "ok": ok, "agents": dict(kinds)})
     except OSError as exc:
         log(f"couldn't record the switch: {exc}")
-    head = f"account switch on {cfg.host} at {at}: {back} of {len(kinds)} back"
+    head = f"{what} on {cfg.host} at {at}: {back} of {len(kinds)} back"
     if ok:
         send_alert(cfg, None, "switch", head)
     else:
@@ -2437,6 +2468,7 @@ def main(argv: list[str] | None = None) -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("run")
     sub.add_parser("list")
+    sub.add_parser("recover")
     for name in ("attach", "restart", "stop", "start", "retire", "revive"):
         sub.add_parser(name).add_argument("agent")
     p = sub.add_parser("new")
@@ -2478,7 +2510,7 @@ def main(argv: list[str] | None = None) -> None:
         Supervisor(cfg).run()
     else:
         {"list": cmd_list, "attach": cmd_attach, "new": cmd_new, "fork": cmd_fork,
-         "rename": cmd_rename, "restart": cmd_restart, "stop": cmd_stop, "start": cmd_start,
+         "rename": cmd_rename, "restart": cmd_restart, "recover": cmd_recover, "stop": cmd_stop, "start": cmd_start,
          "retire": cmd_retire, "revive": cmd_revive, "adopt": cmd_adopt, "auth": cmd_auth}[args.cmd](cfg, args)
 
 

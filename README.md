@@ -140,6 +140,36 @@ unread-account-dialog`, `stuck: no-remote-control`, `stuck: not-running`,
 alert can go to whoever looks after the supervisor without carrying the
 agents' work.
 
+**Recovering a switch without signing in.** `claude-agents recover` does
+what `auth` does after its login, for agents a switch left at Claude Code's
+account dialog or its confirmation: it answers "don't ask again" (or a copy),
+restarts once so Remote Control starts, and wakes each agent with the fixed
+wake line. It touches no agent at any other screen, types nothing else, and
+reports (and alerts, event `switch`) in the same fixed words.
+
+**An operator's key.** `claude-agents-unstick` is the forced command for a
+key that may unstick the agents and do nothing else, in the agents' user's
+`authorized_keys` (never root's):
+
+    restrict,command="/path/to/claude-agents-unstick" ssh-ed25519 AAAA... operator
+
+It takes exactly one of `list`, `restart NAME`, `recover`, `dialog NAME` or
+`cron` from `SSH_ORIGINAL_COMMAND`, and refuses anything else. Its output is
+in fixed words: `list` gives each agent's state, `dialog` the shape of a stuck
+dialog with every word not in its own word list printed as `x`, and `cron`
+each machinery job's tool, when its log last changed and the last status word
+from a fixed set, never a log line. `cron` names only the machinery's own
+tools and reads logs only under `~/cron-logs`. Every use is logged to
+`unstick.log` in the state directory, and `restart` and `recover` refuse if
+that line can't be written.
+
+The filters keep the agents' work from the key's holder, not the key from
+the agents: the wrapper and `claude-agents`, which it loads, are the agents'
+user's own files. So add the key line only at a pinned version that the
+host's reviewers have read, and have them read again before moving the pin.
+A change to the wrapper, or to anything it calls (`screen`, `switch_kind` and
+the dialog matchers, `settle`, `cmd_recover`, `stop`), is a new reading.
+
 **Not answering.** An agent out of credit, or at a dialog the screen check
 missed, goes on taking messages into its queue and never reads them. When an
 idle agent's transcript has ended in a queued, unread message for 15 minutes,
