@@ -154,15 +154,30 @@ key that may unstick the agents and do nothing else, in the agents' user's
 
     restrict,command="/path/to/claude-agents-unstick" ssh-ed25519 AAAA... operator
 
-It takes exactly one of `list`, `restart NAME`, `recover`, `dialog NAME` or
-`cron` from `SSH_ORIGINAL_COMMAND`, and refuses anything else. Its output is
+It takes exactly one of `list`, `restart NAME`, `recover`, `dialog NAME`,
+`cron`, `xmpp-version` or `xmpp-update SHA` from `SSH_ORIGINAL_COMMAND`, and
+refuses anything else. Its output is
 in fixed words: `list` gives each agent's state, `dialog` the shape of a stuck
 dialog with every word not in its own word list printed as `x`, and `cron`
 each machinery job's tool, when its log last changed and the last status word
 from a fixed set, never a log line. `cron` names only the machinery's own
 tools and reads logs only under `~/cron-logs`. Every use is logged to
-`unstick.log` in the state directory, and `restart` and `recover` refuse if
-that line can't be written.
+`unstick.log` in the state directory, and `restart`, `recover` and
+`xmpp-update` refuse if that line can't be written.
+
+`xmpp-version` and `xmpp-update` keep the XMPP channel's install current
+(xmpp-mcp, installed with `uv tool install` from a clone in
+`~/.local/share/xmpp-mcp-src`, with its plugin's marketplace on that clone).
+`xmpp-version` prints the clone's commit and origin (without credentials),
+the installed package's version and where it came from, whether it has the
+channel handshake fix, and the plugin's version and commit. `xmpp-update SHA`
+takes only a full 40-hex commit: it fetches the fixed public mirror's `main`
+with no credential (the URL is in the wrapper, never an argument), refuses a
+commit that isn't on it or a clone with local changes, checks the commit out
+detached, reinstalls the package from that checkout (putting the old commit
+back if the install fails), refreshes the plugin's marketplace, and logs the
+old and new commit and versions. Running agents keep the old server until
+each is restarted (`restart NAME`).
 
 The filters keep the agents' work from the key's holder, not the key from
 the agents: the wrapper and `claude-agents`, which it loads, are the agents'

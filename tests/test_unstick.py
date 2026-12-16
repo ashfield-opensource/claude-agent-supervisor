@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib.machinery
+import json
+import subprocess
 import importlib.util
 from pathlib import Path
 
@@ -151,3 +153,157 @@ def test_acting_verbs_refuse_without_a_log(home: Path, monkeypatch) -> None:
     monkeypatch.setattr(us, "log_use", lambda text: False)
     assert us.main(["restart", "Builder"]) == 2 and stopped == []
     assert us.main(["recover"]) == 2
+
+
+# --- the XMPP channel's install --------------------------------------------------------
+
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t.invalid", "-c", "init.defaultBranch=main"]
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run([*GIT, "-C", str(cwd), *args], check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def _commit(repo: Path, text: str) -> str:
+    (repo / "server.py").write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", text)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def xmpp(home: Path, monkeypatch: pytest.MonkeyPatch):
+    """A mirror with two commits on main and one on a side branch, a source
+    clone at the first, and stand-in uv and claude that record their argv."""
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local/share"))
+    monkeypatch.delenv("UV_TOOL_DIR", raising=False)
+    mirror = home / "mirror"
+    mirror.mkdir()
+    _git(mirror, "init", "-q")
+    first = _commit(mirror, "one")
+    second = _commit(mirror, "two")
+    _git(mirror, "checkout", "-qb", "side")
+    side = _commit(mirror, "side")
+    _git(mirror, "checkout", "-q", "main")
+    src = home / ".local/share/xmpp-mcp-src"
+    subprocess.run([*GIT, "clone", "-q", str(mirror), str(src)], check=True)
+    _git(src, "remote", "set-url", "origin", "https://user:secret@example.invalid/xmpp-mcp.git")
+    _git(src, "checkout", "-q", "--detach", first)
+    monkeypatch.setattr(us, "MIRROR_URL", str(mirror))
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True)
+    calls = home / "calls"
+    for tool in ("uv", "claude"):
+        f = bindir / tool
+        f.write_text(f'#!/bin/sh\necho "{tool} $*" >> {calls}\nexit ${{FAKE_{tool.upper()}_RC:-0}}\n')
+        f.chmod(0o755)
+    site = home / ".local/share/uv/tools/xmpp-mcp/lib/python3.12/site-packages"
+    (site / "xmpp_mcp").mkdir(parents=True)
+    (site / "xmpp_mcp/server.py").write_text("def keep_the_handshake(): pass\n")
+    dist = site / "xmpp_mcp-0.1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Metadata-Version: 2.4\nName: xmpp-mcp\nVersion: 0.1.0\n")
+    (dist / "direct_url.json").write_text(json.dumps(
+        {"url": src.as_uri(), "dir_info": {}}))
+    plugins = home / "claude/plugins"
+    plugins.mkdir(parents=True)
+    (plugins / "installed_plugins.json").write_text(json.dumps({"version": 2, "plugins": {
+        "xmpp@xmpp-mcp": [{"scope": "user", "version": "0.1.1", "installPath": "/x/secret",
+                           "gitCommitSha": first}]}}))
+    return {"src": src, "first": first, "second": second, "side": side, "calls": calls}
+
+
+def test_xmpp_version_reports_fixed_facts_only(xmpp, capsys) -> None:
+    assert us.main(["xmpp-version"]) == 0
+    out = capsys.readouterr().out
+    assert out.splitlines() == [
+        f"source clone: {xmpp['first']} from https://example.invalid/xmpp-mcp.git",
+        "package xmpp-mcp: 0.1.0, from the source clone",
+        "channel handshake fix: yes",
+        f"plugin xmpp@xmpp-mcp (user): version 0.1.1, commit {xmpp['first']}",
+    ]
+    assert "secret" not in out and "user:" not in out
+
+
+def test_xmpp_version_with_nothing_installed(home: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / "none"))
+    assert us.main(["xmpp-version"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "source clone: no clone", "package xmpp-mcp: not installed", "channel handshake fix: no",
+        "plugin xmpp@xmpp-mcp: not installed"]
+
+
+@pytest.mark.parametrize("url, shown", [
+    ("https://ghs_tok@github.com/o/r.git", "https://github.com/o/r.git"),
+    ("https://x-access-token:abc@github.com/o/r", "https://github.com/o/r"),
+    ("git@github.com:o/r.git", "github.com:o/r.git"),
+    ("https://github.com/o/r.git\nevil", "unreadable"),
+])
+def test_origin_loses_its_userinfo(url, shown) -> None:
+    assert us.strip_userinfo(url) == shown
+
+
+@pytest.mark.parametrize("cmd", ["xmpp-update", "xmpp-update main", "xmpp-update HEAD~1",
+                                 "xmpp-update " + "A" * 40, "xmpp-update " + "a" * 39,
+                                 "xmpp-update " + "a" * 41, "xmpp-update --upload-pack=x",
+                                 "xmpp-update " + "a" * 40 + " https://evil.invalid/r.git",
+                                 "xmpp-version now"])
+def test_xmpp_verbs_take_only_a_full_sha(home: Path, cmd: str) -> None:
+    assert us.main(cmd.split()) == 2
+    assert (ca.state_dir() / "unstick.log").read_text().split()[-1] == "refused"
+
+
+def test_xmpp_update_moves_to_a_commit_on_the_mirror(xmpp, capsys) -> None:
+    assert us.main(["xmpp-update", xmpp["second"]]) == 0
+    assert _git(xmpp["src"], "rev-parse", "HEAD") == xmpp["second"]
+    calls = xmpp["calls"].read_text().splitlines()
+    assert calls == [
+        f"uv tool install --force --reinstall xmpp-mcp[webhook] @ {xmpp['src'].as_uri()}",
+        "claude plugin marketplace update xmpp-mcp",
+        "claude plugin update xmpp@xmpp-mcp"]
+    out = capsys.readouterr().out
+    assert f"{xmpp['first']} -> {xmpp['second']}" in out and "restart NAME" in out
+    log = (ca.state_dir() / "unstick.log").read_text()
+    assert f"xmpp-update {xmpp['second']}" in log
+    assert f"xmpp-update done: {xmpp['first']} -> {xmpp['second']}; package 0.1.0" in log
+    assert "secret" not in log and "secret" not in out
+
+
+def test_xmpp_update_refuses_a_commit_off_the_mirrors_main(xmpp, capsys) -> None:
+    assert us.main(["xmpp-update", xmpp["side"]]) == 1
+    assert us.main(["xmpp-update", "f" * 40]) == 1
+    assert _git(xmpp["src"], "rev-parse", "HEAD") == xmpp["first"]
+    assert not xmpp["calls"].exists()
+    assert "not on the mirror's main" in (ca.state_dir() / "unstick.log").read_text()
+
+
+def test_xmpp_update_puts_the_old_commit_back_when_the_install_fails(xmpp, monkeypatch,
+                                                                    capsys) -> None:
+    monkeypatch.setenv("FAKE_UV_RC", "3")
+    assert us.main(["xmpp-update", xmpp["second"]]) == 1
+    assert _git(xmpp["src"], "rev-parse", "HEAD") == xmpp["first"]
+    assert [c.split()[0] for c in xmpp["calls"].read_text().splitlines()] == ["uv"]
+    assert f"install exited 3; clone back at {xmpp['first']}" in (
+        ca.state_dir() / "unstick.log").read_text()
+
+
+def test_xmpp_update_leaves_a_changed_clone_alone(xmpp, capsys) -> None:
+    (xmpp["src"] / "server.py").write_text("local edit")
+    assert us.main(["xmpp-update", xmpp["second"]]) == 1
+    assert _git(xmpp["src"], "rev-parse", "HEAD") == xmpp["first"]
+    assert not xmpp["calls"].exists()
+
+
+def test_xmpp_update_with_no_clone(home: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("HOME", str(home))
+    assert us.main(["xmpp-update", "a" * 40]) == 1
+    assert "no source clone" in capsys.readouterr().err
+
+
+def test_xmpp_update_refuses_without_a_log(xmpp, monkeypatch) -> None:
+    monkeypatch.setattr(us, "log_use", lambda text: False)
+    assert us.main(["xmpp-update", xmpp["second"]]) == 2
+    assert _git(xmpp["src"], "rev-parse", "HEAD") == xmpp["first"]

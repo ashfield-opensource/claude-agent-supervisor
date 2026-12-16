@@ -9,9 +9,13 @@ the same conversation on every start. See README.md.
 claude-agents                  the program (run, list, attach, new, fork, rename, adopt,
                                stop, start, restart, retire, revive, auth)
 claude-agents.service          systemd unit (runs `claude-agents run`)
+claude-agents-unstick          an operator key's forced command: fixed verbs
+                               (list, restart, recover, dialog, cron, xmpp-version,
+                               xmpp-update SHA), fixed-word output; README has why
 config.example.env             host-wide settings; AGENTS_* are ours, the rest
                                goes into each agent's environment
 tests/test_claude_agents.py    unit tests: python3 -m pytest tests
+tests/test_unstick.py
 ```
 
 Facts it depends on (Claude Code 2.1.281; re-check on upgrades):
@@ -47,3 +51,7 @@ Facts it depends on (Claude Code 2.1.281; re-check on upgrades):
   another account", which every `auth` switch meets. An unnumbered choice
   can only be reached with the arrow keys, so `settle` moves the cursor
   and presses Enter only once it sees the cursor on the choice.
+- Limits: Claude Code shows "Org spend limit reached · …" or "You've hit
+  your limit · resets …" (older: "Claude usage limit reached") where a reply
+  would be, and the session then answers nothing. The spend limit is not in
+  the usage API's windows; only the screen shows it (`limit_kind`).

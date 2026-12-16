@@ -24,9 +24,22 @@ no screen text, no transcript, no file of the agents', no log line.
     cron            each cron job naming a tool in TOOLS: the tool, when its
                     log (only under ~/cron-logs) last changed, and the last
                     status word from TOKENS in it
+    xmpp-version    the XMPP channel's install: the source clone's commit and
+                    origin (no credentials), the installed package's version
+                    and the commit or directory it came from, whether it has
+                    the channel handshake fix, and the plugin's version
+    xmpp-update SHA move the source clone to SHA (40 lowercase hex) and
+                    reinstall from it: SHA must be on MIRROR_BRANCH of
+                    MIRROR_URL, a fixed public mirror fetched with no
+                    credential; the clone is checked out detached, the package
+                    reinstalled from that checkout only (the old commit put
+                    back if that fails), and the plugin's marketplace
+                    refreshed. Running agents keep the old server until each
+                    is restarted (restart NAME)
 
 Every use is logged, verb and time, to unstick.log in the state directory;
-restart and recover refuse if that line can't be written.
+restart, recover and xmpp-update refuse if that line can't be written.
+xmpp-update also logs the old and new commit and the versions it found.
 
 These filters keep the agents' work from the key's holder. They don't keep
 the key from the agents: this file and claude-agents, which it loads, are
@@ -35,11 +48,13 @@ readers have read, and re-reads before moving to a new one.
 """
 from __future__ import annotations
 
+import fcntl
 import importlib.machinery
 import importlib.util
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -54,7 +69,13 @@ _loader.exec_module(sys.modules["claude_agents"])
 ca = sys.modules["claude_agents"]
 
 NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,48}")
-VERBS = {"list": 0, "restart": 1, "recover": 0, "dialog": 1, "cron": 0}
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+# Each verb and the argument it takes: None, an agent's name, or a commit.
+VERBS = {"list": None, "restart": NAME_RE, "recover": None, "dialog": NAME_RE,
+         "cron": None, "xmpp-version": None, "xmpp-update": SHA_RE}
+ACTING = ("restart", "recover", "xmpp-update")
+USAGE = ("usage: list | restart NAME | recover | dialog NAME | cron | xmpp-version"
+         " | xmpp-update SHA")
 MAX_LINES, MAX_WIDTH = 30, 100
 
 # The words a Claude Code dialog is made of. Anything else on its screen
@@ -131,6 +152,214 @@ def dialog_shape(text: str | None) -> list[str]:
     return shown
 
 
+# --- the XMPP channel's install -------------------------------------------------------
+#
+# The channel server is installed with `uv tool install` from a source clone,
+# and Claude Code's plugin for it comes from a marketplace on that same clone.
+# xmpp-update moves both forward without a person at the host. Its only input
+# is a commit: the remote, the branch and every path are fixed here.
+
+MIRROR_URL = "https://github.com/ashfield-opensource/xmpp-mcp.git"
+MIRROR_BRANCH = "main"
+MIRROR_REF = "refs/xmpp-update/mirror"
+PACKAGE = "xmpp-mcp"
+EXTRAS = "[webhook]"
+PLUGIN = "xmpp@xmpp-mcp"
+MARKETPLACE = "xmpp-mcp"
+FIX_MARK = "def keep_the_handshake"  # the channel handshake fix, in server.py
+VERSION_RE = re.compile(r"[0-9A-Za-z.+_-]{1,40}")
+GIT_TIMEOUT_S, INSTALL_TIMEOUT_S, PLUGIN_TIMEOUT_S = 180, 900, 180
+
+
+def xmpp_src() -> Path:
+    return ca._home() / ".local/share/xmpp-mcp-src"
+
+
+def uv_tools() -> Path:
+    data = os.environ.get("XDG_DATA_HOME") or str(ca._home() / ".local/share")
+    return Path(os.environ.get("UV_TOOL_DIR") or Path(data) / "uv/tools")
+
+
+def _tool(name: str) -> str | None:
+    """A tool the agents' user installed: ~/.local/bin first (a forced
+    command's PATH is the system's), then PATH."""
+    own = ca._home() / ".local/bin" / name
+    return str(own) if os.access(own, os.X_OK) else shutil.which(name)
+
+
+def _sha(text: str | None) -> str:
+    text = (text or "").strip()
+    return text if SHA_RE.fullmatch(text) else "unknown"
+
+
+def _ver(text) -> str:
+    text = str(text or "").strip()
+    return text if VERSION_RE.fullmatch(text) else "unknown"
+
+
+def _git(*args: str, timeout: float = GIT_TIMEOUT_S) -> subprocess.CompletedProcess:
+    """git in the source clone: never a prompt, never a credential helper,
+    never a hook, output captured (and never printed)."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/bin/false",
+               SSH_ASKPASS="/bin/false", GIT_CONFIG_NOSYSTEM="1")
+    cmd = ["git", "-C", str(xmpp_src()), "-c", "credential.helper=",
+           "-c", "core.hooksPath=/dev/null", *args]
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return subprocess.CompletedProcess(cmd, 124, "", "")
+
+
+def strip_userinfo(url: str) -> str:
+    """A remote URL without anything before an @ in its authority (a token
+    or a user name), and only if it is made of URL characters at all."""
+    url = re.sub(r"^([a-z][a-z0-9+.-]*://)[^/@]*@", r"\1", url.strip())
+    url = re.sub(r"^[^/@:]+@(?=[^/@]+:)", "", url)  # scp-like user@host:path
+    return url if re.fullmatch(r"[A-Za-z0-9:/._~%+-]{1,200}", url) else "unreadable"
+
+
+def clone_state() -> tuple[str, str]:
+    """(HEAD, origin) of the source clone, or ("no clone", "")."""
+    if not (xmpp_src() / ".git").exists():
+        return "no clone", ""
+    head = _git("rev-parse", "HEAD")
+    origin = _git("remote", "get-url", "origin")
+    return (_sha(head.stdout) if head.returncode == 0 else "unknown",
+            strip_userinfo(origin.stdout) if origin.returncode == 0 else "none")
+
+
+def installed_package() -> tuple[str, str, str]:
+    """(version, where from, handshake fix yes/no) of the uv-installed package."""
+    sites = sorted(uv_tools().glob(f"{PACKAGE}/lib/python*/site-packages"))
+    if not sites:
+        return "not installed", "", "no"
+    site = sites[-1]
+    dists = sorted(site.glob(PACKAGE.replace("-", "_") + "-*.dist-info"))
+    version, source = "unknown", "unknown"
+    if dists:
+        try:
+            for line in (dists[-1] / "METADATA").read_text(errors="replace").splitlines():
+                if line.startswith("Version:"):
+                    version = _ver(line.split(":", 1)[1])
+                    break
+        except OSError:
+            pass
+        direct = ca.read_json(dists[-1] / "direct_url.json")
+        commit = (direct.get("vcs_info") or {}).get("commit_id") if isinstance(
+            direct.get("vcs_info"), dict) else None
+        url = direct.get("url") if isinstance(direct.get("url"), str) else ""
+        if commit:
+            source = f"commit {_sha(commit)}"
+        elif url.startswith("file://") and Path(url[7:]) == xmpp_src():
+            source = "the source clone"
+        elif url:
+            source = "elsewhere"
+    try:
+        fixed = FIX_MARK in (site / "xmpp_mcp/server.py").read_text(errors="replace")
+    except OSError:
+        fixed = False
+    return version, source, "yes" if fixed else "no"
+
+
+def installed_plugin() -> list[str]:
+    """The plugin's install records: scope, version and commit, one line each."""
+    data = ca.read_json(ca.claude_home() / "plugins/installed_plugins.json")
+    entries = (data.get("plugins") or {}).get(PLUGIN) if isinstance(
+        data.get("plugins"), dict) else None
+    if not isinstance(entries, list) or not entries:
+        return [f"plugin {PLUGIN}: not installed"]
+    out = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        scope = e.get("scope") if e.get("scope") in ("user", "project", "local") else "other"
+        out.append(f"plugin {PLUGIN} ({scope}): version {_ver(e.get('version'))}, "
+                   f"commit {_sha(e.get('gitCommitSha'))}")
+    return out or [f"plugin {PLUGIN}: unreadable"]
+
+
+def version_lines() -> list[str]:
+    head, origin = clone_state()
+    version, source, fixed = installed_package()
+    lines = [f"source clone: {head}" + (f" from {origin}" if origin else "")]
+    lines.append(f"package {PACKAGE}: {version}" + (f", from {source}" if source else ""))
+    lines.append(f"channel handshake fix: {fixed}")
+    return lines + installed_plugin()
+
+
+def do_xmpp_update(sha: str) -> int:
+    """Move the clone to ``sha`` (on the mirror's branch) and reinstall."""
+    src = xmpp_src()
+    if not (src / ".git").exists():
+        print("xmpp-update: no source clone", file=sys.stderr)
+        return 1
+    ca.state_dir().mkdir(parents=True, exist_ok=True)
+    with open(ca.state_dir() / "xmpp-update.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("xmpp-update: another update is running", file=sys.stderr)
+            return 1
+        return _update(sha)
+
+
+def _update(sha: str) -> int:
+    src = xmpp_src()
+    dirty = _git("status", "--porcelain", "--untracked-files=no")
+    if dirty.returncode != 0 or dirty.stdout.strip():
+        print("xmpp-update: the source clone has local changes; not touched", file=sys.stderr)
+        return 1
+    old = _sha(_git("rev-parse", "HEAD").stdout)
+    fetch = _git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", MIRROR_URL,
+                 f"+refs/heads/{MIRROR_BRANCH}:{MIRROR_REF}")
+    if fetch.returncode != 0:
+        print(f"xmpp-update: fetching the mirror failed (git exited {fetch.returncode})",
+              file=sys.stderr)
+        return 1
+    if _git("cat-file", "-e", f"{sha}^{{commit}}").returncode != 0 or _git(
+            "merge-base", "--is-ancestor", sha, MIRROR_REF).returncode != 0:
+        log_use(f"xmpp-update refused: {sha} not on the mirror's {MIRROR_BRANCH}")
+        print(f"xmpp-update: {sha} isn't on the mirror's {MIRROR_BRANCH}", file=sys.stderr)
+        return 1
+    if _git("checkout", "--quiet", "--detach", sha).returncode != 0:
+        print("xmpp-update: checkout failed; nothing changed", file=sys.stderr)
+        return 1
+    uv = _tool("uv")
+    try:
+        rc = subprocess.run(
+            [uv, "tool", "install", "--force", "--reinstall",
+             f"{PACKAGE}{EXTRAS} @ {src.as_uri()}"],
+            capture_output=True, text=True, timeout=INSTALL_TIMEOUT_S).returncode if uv else 127
+    except (OSError, subprocess.TimeoutExpired):
+        rc = 124
+    if rc != 0:
+        back = old != "unknown" and _git("checkout", "--quiet", "--detach", old).returncode == 0
+        log_use(f"xmpp-update failed: install exited {rc}; clone "
+                + (f"back at {old}" if back else "NOT restored"))
+        print(f"xmpp-update: the install failed (exit {rc}); the clone is "
+              + (f"back at {old}" if back else "NOT back at its old commit"), file=sys.stderr)
+        return 1
+    plugin_rcs = []
+    claude = _tool("claude")
+    for args in (["plugin", "marketplace", "update", MARKETPLACE], ["plugin", "update", PLUGIN]):
+        try:
+            plugin_rcs.append(subprocess.run(
+                [claude, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                timeout=PLUGIN_TIMEOUT_S).returncode if claude else 127)
+        except (OSError, subprocess.TimeoutExpired):
+            plugin_rcs.append(124)
+    version, _, fixed = installed_package()
+    plugins = "; ".join(installed_plugin())
+    log_use(f"xmpp-update done: {old} -> {sha}; package {version}, handshake fix {fixed}; "
+            f"{plugins}; marketplace update exit {plugin_rcs[0]}, plugin update exit "
+            f"{plugin_rcs[1]}")
+    print(f"xmpp-update: {old} -> {sha}")
+    print("\n".join(version_lines()))
+    print(f"marketplace update: exit {plugin_rcs[0]}; plugin update: exit {plugin_rcs[1]}")
+    print("running agents keep the old server until each is restarted (restart NAME)")
+    return 0
+
+
 def agent_state(a) -> str:
     p = ca.pane(a.sid)
     if a.meta.get("stopped"):
@@ -193,22 +422,22 @@ def main(argv: list[str] | None = None) -> int:
         words = shlex.split(raw)
     except ValueError:
         words = []
-    if not words or words[0] not in VERBS or len(words) != 1 + VERBS[words[0]] or (
-            VERBS[words[0]] and not NAME_RE.fullmatch(words[1])):
+    arg = VERBS.get(words[0]) if words else None
+    if not words or words[0] not in VERBS or len(words) != 1 + (arg is not None) or (
+            arg is not None and not arg.fullmatch(words[1])):
         log_use("refused")
-        print("usage: list | restart NAME | recover | dialog NAME | cron", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         return 2
     verb = words[0]
     cfg = ca.load_config()
-    if VERBS[verb]:
+    if arg is NAME_RE:
         names = {a.name: a for a in ca.list_agents(cfg.root)}
         if words[1] not in names:
             log_use(f"{verb} refused: no such agent")
             print(f"no agent called {words[1]}", file=sys.stderr)
             return 2
         a = names[words[1]]
-    if not log_use(verb + (f" {words[1]}" if VERBS[verb] else "")) and verb in ("restart",
-                                                                              "recover"):
+    if not log_use(verb + (f" {words[1]}" if arg is not None else "")) and verb in ACTING:
         print("claude-agents-unstick: can't write unstick.log; refusing to act",
               file=sys.stderr)
         return 2
@@ -226,6 +455,10 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(dialog_shape(ca.screen(a.sid))))
     elif verb == "cron":
         do_cron()
+    elif verb == "xmpp-version":
+        print("\n".join(version_lines()))
+    elif verb == "xmpp-update":
+        return do_xmpp_update(words[1])
     return 0
 
 
