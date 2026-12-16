@@ -134,7 +134,8 @@ dialog with `claude-agents attach AGENT`.
 `switch`). It sends one line when every agent came back, and otherwise one
 line per agent. Each outcome is one of a fixed set of words, never screen
 text: `back`, `back, on a copy`, `stuck: account-dialog`, `stuck:
-confirmation`, `stuck: feedback-draft`, `stuck: dialog`, `stuck:
+confirmation`, `stuck: feedback-draft`, `stuck: spend-limit`, `stuck:
+usage-limit`, `stuck: dialog`, `stuck:
 unread-account-dialog`, `stuck: no-remote-control`, `stuck: not-running`,
 `stopped: no-choice`, `stopped: cursor` or `stopped: copy-failed`. So the
 alert can go to whoever looks after the supervisor without carrying the
@@ -175,6 +176,15 @@ missed, goes on taking messages into its queue and never reads them. When an
 idle agent's transcript has ended in a queued, unread message for 15 minutes,
 the same command runs once (`$ALERT_EVENT` `not-answering`), and once more
 (`answering`) when it reads again.
+
+**Spend and usage limits.** Claude Code says so where a reply would be when
+the organisation's spend limit or a usage window stops it. The supervisor
+reads the last 30 lines above each running agent's prompt for that notice
+and, at each change, runs the same command (`$ALERT_EVENT` `limit`) with
+fixed words: `NAME on HOST is stuck: spend-limit` (or `usage-limit`), and
+`NAME on HOST is past its spend-limit` when it has gone. A spend limit isn't
+one of the account's usage windows, so while any agent shows one the usage
+push (below) reports state 2.
 
 **A memory ceiling per agent.** An agent's tests run as its children, so
 one runaway test can take the whole host's memory and starve every other
@@ -300,7 +310,8 @@ work-1`). Unset: no reads.
 URL; any other turns it off with a log line), each usage read, every 5
 minutes, also POSTs `{"generated": <unix seconds>, "state": N}` there, with
 N 0 when every window is below `AGENTS_USAGE_ALERT_AT`, 1 at or above it, 2
-at 100%, and 3 when the read failed. It carries no account name and no other
+at 100% or while any agent's screen shows a spend or usage limit, and 3 when
+the read failed. It carries no account name and no other
 key. It reads usage even without `AGENTS_ACCOUNTS`, which only adds the
 alert. The bearer token is 64 hex digits (32 random bytes) in
 `AGENTS_USAGE_PUSH_TOKEN_FILE` (default

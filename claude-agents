@@ -918,6 +918,8 @@ class Supervisor:
         self.not_answering: set[str] = set()  # agents alerted as not answering
         self.account_held: set[str] = set()  # agents held for a moved account
         self.rc_up: dict[str, int] = {}  # startedAt of a process seen with Remote Control up
+        self.limits: dict[str, str] = {}  # agents whose screen shows a limit: its kind
+        self.limits_said: dict[str, str | None] = {}  # what the last limit alert said
         self.stopping = False
         self.usage_watch = UsageWatch(cfg)
 
@@ -940,9 +942,13 @@ class Supervisor:
             if sid not in agents:
                 self.waiting.pop(sid)
         self._report_forks(list(agents.values()))
-        self.usage_watch.check(list(agents.values()))
+        for sid in [s for s in self.limits if s not in agents]:
+            self.limits.pop(sid)
+        self.usage_watch.check(list(agents.values()), at_limit=bool(self.limits))
         for sid, agent in agents.items():
             p = pane(sid)
+            up = p is not None and not p.dead and not agent.meta.get("stopped")
+            self._limit(agent, limit_kind(screen(sid)) if up else None)
             if self.cfg.alert_cmd:
                 live = p is not None and not p.dead and not agent.meta.get("stopped")
                 self._watch(agent, waiting_prompt(screen(sid)) if live else None, now)
@@ -1043,6 +1049,23 @@ class Supervisor:
         elif not stale and agent.sid in self.not_answering:
             self.not_answering.discard(agent.sid)
             send_alert(self.cfg, agent, "answering", f"{agent.name} on {self.cfg.host} reads again")
+
+    def _limit(self, agent: Agent, kind: str | None) -> None:
+        """Track an agent at a spend or usage limit (the usage push reports
+        it), and alert, event `limit`, in fixed words at each change."""
+        if kind:
+            self.limits[agent.sid] = kind
+        else:
+            self.limits.pop(agent.sid, None)
+        said = self.limits_said.get(agent.sid)
+        if kind == said or not self.cfg.alert_cmd:
+            return
+        text = (f"{agent.name} on {self.cfg.host} is stuck: {kind}" if kind else
+                f"{agent.name} on {self.cfg.host} is past its {said}")
+        if send_alert(self.cfg, agent, "limit", text):
+            self.limits_said[agent.sid] = kind
+            log(f"{agent.name}: " + (f"at a {kind}" if kind else f"past its {said}")
+                + "; alert sent")
 
     def _watch(self, agent: Agent, what: str | None, now: float) -> None:
         """Alert once when the agent has sat at a dialog for AGENTS_ALERT_AFTER
@@ -2147,6 +2170,35 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
     return lines, ok
 
 
+# Claude Code's notices that the account can't take another request: the
+# organisation's spend limit, or a usage window used up. They show where a
+# reply would be, so only the last LIMIT_LINES lines above the prompt are
+# read, and only a line that starts with one (after the reply's marks): the
+# same words quoted in a reply, mid-sentence, don't count.
+LIMIT_LINES = 30
+_LIMIT_LEAD = r"^[\s⎿⏺●·*✻>│]*(?:api error:?\s*)?"
+_SPEND_LIMIT = re.compile(_LIMIT_LEAD + r"(?:(?:org(?:anization)?'?s?\s+)?(?:monthly\s+)?"
+                          r"spend(?:ing)?\s+limit\s+(?:reached|hit|exceeded)"
+                          r"|you(?:'ve|\s+have)\s+hit\s+your\s+(?:org(?:anization)?'?s?\s+)?"
+                          r"(?:monthly\s+)?spend(?:ing)?\s+limit)", re.IGNORECASE)
+_USAGE_LIMIT = re.compile(_LIMIT_LEAD + r"(?:(?:claude\s+)?(?:usage|session|weekly|daily|"
+                          r"5-hour|opus|sonnet)\s+limit\s+(?:reached|hit)|you['’]ve\s+hit\s+"
+                          r"your\s+(?:\w+\s+)?limit)", re.IGNORECASE)
+
+
+def limit_kind(text: str | None) -> str | None:
+    """"spend-limit" or "usage-limit" when the screen's last lines above
+    the prompt carry Claude Code's notice of one, else None."""
+    lines = (text or "").rstrip().splitlines()
+    end = max((i for i, line in enumerate(lines) if _PROMPT.match(line)), default=len(lines))
+    tail = lines[max(0, end - LIMIT_LINES):end]
+    if any(_SPEND_LIMIT.match(line) for line in tail):
+        return "spend-limit"
+    if any(_USAGE_LIMIT.match(line) for line in tail):
+        return "usage-limit"
+    return None
+
+
 def switch_kind(done: str | None, text: str | None, copied: bool = False) -> str:
     """An agent's outcome after a switch in fixed words only, never screen
     text, so it can go wherever the alert goes: back, stuck: <kind> or
@@ -2168,6 +2220,9 @@ def switch_kind(done: str | None, text: str | None, copied: bool = False) -> str
         return "stuck: dialog"
     if _unread_dialog(text) != "a screen with no remote control":
         return "stuck: unread-account-dialog"
+    # Behind any dialog: a dialog on screen is what needs answering first.
+    if limit := limit_kind(text):
+        return f"stuck: {limit}"
     return "stuck: no-remote-control"
 
 
@@ -2310,7 +2365,8 @@ def _auth_delete(cfg: Config, name: str) -> None:
 #
 # With AGENTS_USAGE_PUSH_URL, each read's outcome is also POSTed there as
 # {"generated": <unix seconds>, "state": N}: 0 ok, 1 at AGENTS_USAGE_ALERT_AT,
-# 2 at 100%, 3 unknown (the read failed). No account name and no other key.
+# 2 at 100% or while any agent's screen shows a spend or usage limit, 3 unknown
+# (the read failed). No account name and no other key.
 # The bearer token is read from AGENTS_USAGE_PUSH_TOKEN_FILE at each push and
 # goes in the header only; a failed push is logged by its type only.
 
@@ -2468,7 +2524,10 @@ class UsageWatch:
         except Exception as exc:  # noqa: BLE001 - its type only, never its text
             log(f"usage push: failed ({type(exc).__name__})")
 
-    def check(self, agents: list[Agent]) -> None:
+    def check(self, agents: list[Agent], at_limit: bool = False) -> None:
+        """``at_limit``: some agent's screen shows a spend or usage limit,
+        which the account's usage windows may not (an organisation's spend
+        limit isn't one of them); the push then says 2, at the limit."""
         if not self.cfg.accounts and not self.cfg.push_url:
             return
         now = self.clock()
@@ -2476,7 +2535,7 @@ class UsageWatch:
             return
         self.next_read = now + USAGE_EVERY_S
         windows = self.read()
-        self.push(usage_state(windows, self.cfg.alert_at), now)
+        self.push(2 if at_limit else usage_state(windows, self.cfg.alert_at), now)
         if not self.cfg.accounts:
             return
         if windows is None:

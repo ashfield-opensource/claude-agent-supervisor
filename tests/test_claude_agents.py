@@ -2348,3 +2348,89 @@ def test_a_status_line_after_the_queue_does_not_hide_it(home: Path) -> None:
     assert ca.unanswered_since(a.real, a.sid) == pytest.approx(t, abs=1)
     _record(a, {"type": "user", "timestamp": _iso(t + 200)})
     assert ca.unanswered_since(a.real, a.sid) is None  # read
+
+
+# --- spend and usage limits ------------------------------------------------------------
+
+SPEND = ("⏺ Working on it.\n"
+         "  ⎿  Org spend limit reached · Your weekly limit resets Dec 17 at 12:00 AM\n\n"
+         + "─" * 40 + "\n> \n" + "─" * 40 + "\n  ? for shortcuts\n")
+USAGE_HIT = "  ⎿  You've hit your limit · resets 3pm (UTC)\n\n> \n  ? for shortcuts\n"
+
+
+@pytest.mark.parametrize("text, kind", [
+    (SPEND, "spend-limit"),
+    (USAGE_HIT, "usage-limit"),
+    ("  ⎿  Claude usage limit reached. Your limit will reset at 5pm.\n> \n", "usage-limit"),
+    ("5-hour limit reached ∙ resets 3pm\n> \n", "usage-limit"),
+    ("  ⎿  API Error: spend limit reached\n", "spend-limit"),
+    ("  ⎿  You've hit your org's monthly spend limit\n\n> \n", "spend-limit"),
+    ("  ⎿  API Error: You've hit your org's monthly spend limit\n> \n", "spend-limit"),
+    ("  ⎿  You have hit your spend limit\n> \n", "spend-limit"),
+    # Quoted in a reply, mid-sentence, it isn't the notice.
+    ("⏺ The log says org spend limit reached, so I waited.\n> \n", None),
+    # Older than the last LIMIT_LINES lines above the prompt: past.
+    ("  ⎿  Org spend limit reached\n" + "⏺ more work\n" * 31 + "> \n", None),
+    # Below the prompt is the footer, not a reply.
+    ("> \n  ⎿  Org spend limit reached\n", None),
+    ("> \n", None),
+    (None, None),
+])
+def test_limit_kind_reads_only_the_notice_above_the_prompt(text, kind) -> None:
+    assert ca.limit_kind(text) == kind
+
+
+def test_switch_kind_names_a_limit() -> None:
+    assert ca.switch_kind(None, SPEND) == "stuck: spend-limit"
+    assert ca.switch_kind(None, USAGE_HIT) == "stuck: usage-limit"
+
+
+def test_a_limit_alerts_once_per_change_in_fixed_words(home: Path, monkeypatch) -> None:
+    sup, agent, alerts = _watcher(home, monkeypatch)
+    sup._limit(agent, "spend-limit")
+    sup._limit(agent, "spend-limit")
+    assert alerts.sent == [("limit", "Builder on host1 is stuck: spend-limit")]
+    sup._limit(agent, "usage-limit")
+    sup._limit(agent, None)
+    sup._limit(agent, None)
+    assert [t for _, t in alerts.sent[1:]] == ["Builder on host1 is stuck: usage-limit",
+                                               "Builder on host1 is past its usage-limit"]
+    assert sup.limits == {}
+
+
+def test_a_failed_limit_alert_is_sent_again(home: Path, monkeypatch) -> None:
+    sup, agent, alerts = _watcher(home, monkeypatch, ok=False)
+    sup._limit(agent, "spend-limit")
+    alerts.ok = True
+    sup._limit(agent, "spend-limit")
+    assert len(alerts.sent) == 2 and sup.limits_said[agent.sid] == "spend-limit"
+
+
+def test_the_tick_tracks_limits_and_tells_the_usage_push(home: Path, monkeypatch) -> None:
+    sup, agent, alerts = _watcher(home, monkeypatch)
+    monkeypatch.setattr(ca, "pane", lambda sid: ca.Pane(False, 1, ""))
+    monkeypatch.setattr(ca, "screen", lambda sid: SPEND)
+    monkeypatch.setattr(ca, "live_session", lambda pid: {})
+    seen = []
+    monkeypatch.setattr(sup.usage_watch, "check",
+                        lambda agents, at_limit=False: seen.append(at_limit))
+    for name in ("_account_dialog", "_close_rc_panel", "_follow"):
+        monkeypatch.setattr(sup, name, lambda *a, **k: False)
+    sup.tick()
+    sup.tick()
+    assert seen == [False, True]  # the push reads last tick's screens
+    assert sup.limits == {agent.sid: "spend-limit"}
+    assert ("limit", "Builder on host1 is stuck: spend-limit") in alerts.sent
+
+
+def test_an_agent_at_a_limit_pushes_state_2(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    usage["windows"] = [(10.0, None)]
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)
+    usage["windows"] = None
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)
+    clock.now += ca.USAGE_EVERY_S
+    w.check([])
+    assert [p["state"] for p in _pushed(op)] == [2, 2, 3]
