@@ -1759,17 +1759,28 @@ def test_the_threshold_is_configurable(rot, tmp_path: Path) -> None:
         assert ca.load_config(tmp_path / "b.env").alert_at == 98.0
 
 
-def test_unknown_usage_alerts_once_after_an_hour(rot) -> None:
+def test_unknown_usage_alerts_once_at_the_second_failed_read(rot) -> None:
     r, alerts, clock, usage = rot()
     usage["windows"] = None
-    for _ in range(int(ca.UNKNOWN_ALERT_S // ca.USAGE_EVERY_S) + 3):
+    _tick(r, clock)
+    assert alerts.sent == []
+    for _ in range(5):
         _tick(r, clock)
-    assert [e for e, _ in alerts.sent] == ["usage-unknown"]
+    assert alerts.sent == [("usage-unknown", "host1: the Claude account's usage has been "
+                            "unknown for 5 min; its login may be gone")]
     usage["windows"] = [(5.0, None)]
     _tick(r, clock)
     usage["windows"] = None
     _tick(r, clock)
     assert len(alerts.sent) == 1
+
+
+def test_unknown_usage_alerts_without_accounts_too(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    usage["windows"] = None
+    _tick(w, clock)
+    _tick(w, clock)
+    assert [e for e, _ in ca.send_alert.sent] == ["usage-unknown"]
 
 
 def test_no_second_read_until_the_interval(rot) -> None:
@@ -2355,6 +2366,14 @@ def test_a_status_line_after_the_queue_does_not_hide_it(home: Path) -> None:
 SPEND = ("⏺ Working on it.\n"
          "  ⎿  Org spend limit reached · Your weekly limit resets Dec 17 at 12:00 AM\n\n"
          + "─" * 40 + "\n> \n" + "─" * 40 + "\n  ? for shortcuts\n")
+# Claude Code 2.1.348's screen with no login (captured in an empty home, 120
+# columns): as it starts, and after a message.
+_SIGNED_OUT_FOOTER = ("  ⏵⏵ auto mode on (shift+tab to cycle)" + " " * 54
+                      + "Not logged in · run /login\n")
+SIGNED_OUT_IDLE = "─" * 120 + "\n❯\xa0\n" + "─" * 120 + "\n" + _SIGNED_OUT_FOOTER
+SIGNED_OUT = ("❯ hello\n  ⎿ \xa0Not logged in · Please run /login\n\n" + "─" * 120
+              + "\n❯\xa0Once fixed, resend your message\n" + "─" * 120 + "\n"
+              + _SIGNED_OUT_FOOTER)
 USAGE_HIT = "  ⎿  You've hit your limit · resets 3pm (UTC)\n\n> \n  ? for shortcuts\n"
 
 
@@ -2373,6 +2392,21 @@ USAGE_HIT = "  ⎿  You've hit your limit · resets 3pm (UTC)\n\n> \n  ? for sho
     ("  ⎿  Org spend limit reached\n" + "⏺ more work\n" * 31 + "> \n", None),
     # Below the prompt is the footer, not a reply.
     ("> \n  ⎿  Org spend limit reached\n", None),
+    # A login that is gone: the texts Claude Code 2.1.347 shows.
+    (SIGNED_OUT, "sign-in"),
+    (SIGNED_OUT_IDLE, "sign-in"),
+    (SIGNED_OUT.replace(_SIGNED_OUT_FOOTER, ""), "sign-in"),
+    ("❯ see why it says Not logged in · run /login\n", None),
+    # Several notices: the newest one holds.
+    ("  ⎿  Not logged in · Please run /login\n  ⎿  Org spend limit reached\n> \n", "spend-limit"),
+    ("  ⎿  Org spend limit reached\n  ⎿  Login expired · Please run /login\n> \n", "sign-in"),
+    ("⏺ Login expired · Please run /login\n> \n", "sign-in"),
+    ("  ⎿  Login expired · Run /login to sign in again, or re-authenticate\n> \n", "sign-in"),
+    ("  ⎿  OAuth token revoked · Please run /login\n> \n", "sign-in"),
+    ("  ⎿  Login reached its time limit · Please run /login\n> \n", "sign-in"),
+    ("  ⎿  Please run /login · API Error: 401\n> \n", "sign-in"),
+    ("⏺ The log says Not logged in · Please run /login, so I waited.\n> \n", None),
+    ("⏺ Not logged in to the registry, so I skipped it.\n> \n", None),
     ("> \n", None),
     (None, None),
 ])
@@ -2396,6 +2430,25 @@ def test_a_limit_alerts_once_per_change_in_fixed_words(home: Path, monkeypatch) 
     assert [t for _, t in alerts.sent[1:]] == ["Builder on host1 is stuck: usage-limit",
                                                "Builder on host1 is past its usage-limit"]
     assert sup.limits == {}
+
+
+def test_the_first_signed_out_agent_alerts_and_isnt_a_limit(home: Path, monkeypatch) -> None:
+    assert ca.switch_kind(None, SIGNED_OUT) == "stuck: sign-in"
+    sup, agent, alerts = _watcher(home, monkeypatch)
+    monkeypatch.setattr(ca, "pane", lambda sid: ca.Pane(False, 1, ""))
+    monkeypatch.setattr(ca, "screen", lambda sid: SIGNED_OUT)
+    monkeypatch.setattr(ca, "live_session", lambda pid: {})
+    seen = []
+    monkeypatch.setattr(sup.usage_watch, "check",
+                        lambda agents, at_limit=False: seen.append(at_limit))
+    for name in ("_account_dialog", "_close_rc_panel", "_follow"):
+        monkeypatch.setattr(sup, name, lambda *a, **k: False)
+    sup.tick()
+    sup.tick()
+    assert alerts.sent == [("sign-in", "Builder on host1 is stuck: sign-in")]
+    assert seen == [False, False]  # the push says what the read says (3), not "at a limit"
+    sup._limit(agent, None)
+    assert alerts.sent[1:] == [("sign-in", "Builder on host1 is past its sign-in")]
 
 
 def test_a_failed_limit_alert_is_sent_again(home: Path, monkeypatch) -> None:

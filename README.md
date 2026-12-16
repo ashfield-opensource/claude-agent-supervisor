@@ -135,7 +135,7 @@ dialog with `claude-agents attach AGENT`.
 line per agent. Each outcome is one of a fixed set of words, never screen
 text: `back`, `back, on a copy`, `stuck: account-dialog`, `stuck:
 confirmation`, `stuck: feedback-draft`, `stuck: spend-limit`, `stuck:
-usage-limit`, `stuck: dialog`, `stuck:
+usage-limit`, `stuck: sign-in`, `stuck: dialog`, `stuck:
 unread-account-dialog`, `stuck: no-remote-control`, `stuck: not-running`,
 `stopped: no-choice`, `stopped: cursor` or `stopped: copy-failed`. So the
 alert can go to whoever looks after the supervisor without carrying the
@@ -185,6 +185,15 @@ fixed words: `NAME on HOST is stuck: spend-limit` (or `usage-limit`), and
 `NAME on HOST is past its spend-limit` when it has gone. A spend limit isn't
 one of the account's usage windows, so while any agent shows one the usage
 push (below) reports state 2.
+
+**Signed out.** When the login is gone or refused, Claude Code answers every
+message with a line such as "Not logged in · Please run /login". The
+supervisor reads it the same way, and the status line under the prompt that
+says so before any message comes, and runs the command (`$ALERT_EVENT`
+`sign-in`) at the first agent that shows it: `NAME on HOST is stuck:
+sign-in`. The login is shared, so the rest of the host is about to stop. The
+supervisor sends this itself, so send these alerts to somebody who doesn't
+run on the same login.
 
 **A memory ceiling per agent.** An agent's tests run as its children, so
 one runaway test can take the whole host's memory and starve every other
@@ -300,7 +309,8 @@ account's usage can be read). A person then picks one and switches with
 `claude-agents auth NAME`. **It never switches by itself**: which account
 comes next matters, so that is the owner's choice for now. It alerts again
 only once the usage has dropped below the mark, or for another account. It
-says `usage-unknown` once when reads have failed for an hour; a failed read
+says `usage-unknown` once at the second failed read in a row (with
+`AGENTS_USAGE_PUSH_URL` too, without `AGENTS_ACCOUNTS`); a failed read
 is logged by its type only. Since alerts carry the names, a name that looks
 like a login email turns the alerts off at start, with a log line that
 doesn't print it: save the accounts under plain names (`claude-agents auth

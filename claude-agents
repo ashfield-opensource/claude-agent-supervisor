@@ -918,7 +918,7 @@ class Supervisor:
         self.not_answering: set[str] = set()  # agents alerted as not answering
         self.account_held: set[str] = set()  # agents held for a moved account
         self.rc_up: dict[str, int] = {}  # startedAt of a process seen with Remote Control up
-        self.limits: dict[str, str] = {}  # agents whose screen shows a limit: its kind
+        self.limits: dict[str, str] = {}  # agents whose screen shows a notice: its kind
         self.limits_said: dict[str, str | None] = {}  # what the last limit alert said
         self.stopping = False
         self.usage_watch = UsageWatch(cfg)
@@ -944,7 +944,8 @@ class Supervisor:
         self._report_forks(list(agents.values()))
         for sid in [s for s in self.limits if s not in agents]:
             self.limits.pop(sid)
-        self.usage_watch.check(list(agents.values()), at_limit=bool(self.limits))
+        self.usage_watch.check(list(agents.values()),
+                               at_limit=any(k != SIGN_IN for k in self.limits.values()))
         for sid, agent in agents.items():
             p = pane(sid)
             up = p is not None and not p.dead and not agent.meta.get("stopped")
@@ -1052,7 +1053,9 @@ class Supervisor:
 
     def _limit(self, agent: Agent, kind: str | None) -> None:
         """Track an agent at a spend or usage limit (the usage push reports
-        it), and alert, event `limit`, in fixed words at each change."""
+        it) or signed out, and alert, event `limit` (or `sign-in`), in fixed
+        words at each change. The supervisor sends it itself, so it goes out
+        when every agent on the host has stopped."""
         if kind:
             self.limits[agent.sid] = kind
         else:
@@ -1062,7 +1065,7 @@ class Supervisor:
             return
         text = (f"{agent.name} on {self.cfg.host} is stuck: {kind}" if kind else
                 f"{agent.name} on {self.cfg.host} is past its {said}")
-        if send_alert(self.cfg, agent, "limit", text):
+        if send_alert(self.cfg, agent, "sign-in" if SIGN_IN in (kind, said) else "limit", text):
             self.limits_said[agent.sid] = kind
             log(f"{agent.name}: " + (f"at a {kind}" if kind else f"past its {said}")
                 + "; alert sent")
@@ -2171,7 +2174,11 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
 
 
 # Claude Code's notices that the account can't take another request: the
-# organisation's spend limit, or a usage window used up. They show where a
+# organisation's spend limit, a usage window used up, or a login that is gone
+# or refused ("Not logged in · Please run /login"). Every agent on a host
+# shares the login, so one that shows the last means all will stop; a message
+# to such an agent is read and fails at once, so `not-answering` never sees
+# it. They show where a
 # reply would be, so only the last LIMIT_LINES lines above the prompt are
 # read, and only a line that starts with one (after the reply's marks): the
 # same words quoted in a reply, mid-sentence, don't count.
@@ -2186,16 +2193,30 @@ _USAGE_LIMIT = re.compile(_LIMIT_LEAD + r"(?:(?:claude\s+)?(?:usage|session|week
                           r"your\s+(?:\w+\s+)?limit)", re.IGNORECASE)
 
 
+SIGN_IN = "sign-in"
+# Claude Code 2.1.347's texts: each is a state, then "Please run /login".
+_SIGN_IN = re.compile(_LIMIT_LEAD + r"(?:(?:not logged in|(?:login|session) (?:has )?expired"
+                      r"|login reached its time limit|oauth token (?:revoked|(?:has )?expired))"
+                      r"\W+(?:please )?run /login\b|please run /login\b)", re.IGNORECASE)
+# The status line under the prompt says it too, right-aligned, before any
+# message has failed, so an idle agent counts.
+_SIGN_IN_FOOTER = re.compile(r"(?:^|\s{2,})not logged in\W+run /login\s*$", re.IGNORECASE)
+
+
 def limit_kind(text: str | None) -> str | None:
-    """"spend-limit" or "usage-limit" when the screen's last lines above
-    the prompt carry Claude Code's notice of one, else None."""
+    """"sign-in", "spend-limit" or "usage-limit" when the screen's last lines
+    above the prompt carry Claude Code's notice of one (or, for "sign-in",
+    the status line below it does), else None."""
     lines = (text or "").rstrip().splitlines()
     end = max((i for i, line in enumerate(lines) if _PROMPT.match(line)), default=len(lines))
     tail = lines[max(0, end - LIMIT_LINES):end]
-    if any(_SPEND_LIMIT.match(line) for line in tail):
-        return "spend-limit"
-    if any(_USAGE_LIMIT.match(line) for line in tail):
-        return "usage-limit"
+    if any(_SIGN_IN_FOOTER.search(line) for line in lines[end + 1:]):
+        return SIGN_IN
+    for line in reversed(tail):  # the newest notice is the one that holds
+        for kind, notice in ((SIGN_IN, _SIGN_IN), ("spend-limit", _SPEND_LIMIT),
+                             ("usage-limit", _USAGE_LIMIT)):
+            if notice.match(line):
+                return kind
     return None
 
 
@@ -2373,8 +2394,10 @@ def _auth_delete(cfg: Config, name: str) -> None:
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_BETA = "oauth-2025-04-20"
 USAGE_EVERY_S = 300.0
-# How long reads may fail before one "usage unknown" alert.
-UNKNOWN_ALERT_S = 3600.0
+# How long reads may fail before one "usage unknown" alert: at the second
+# failed read in a row. It doesn't depend on any wording on a screen, so it is
+# the second sign of a lost login.
+UNKNOWN_ALERT_S = USAGE_EVERY_S
 # How long an account counts as used up when the read gave no reset time.
 NO_RESET_S = 3600.0
 ACCOUNTS_FILE = "accounts.json"
@@ -2536,17 +2559,17 @@ class UsageWatch:
         self.next_read = now + USAGE_EVERY_S
         windows = self.read()
         self.push(2 if at_limit else usage_state(windows, self.cfg.alert_at), now)
-        if not self.cfg.accounts:
-            return
         if windows is None:
             self.unknown_since = self.unknown_since or now
             if now - self.unknown_since >= UNKNOWN_ALERT_S:
                 self._once("usage-unknown", "usage-unknown",
                            f"{self.cfg.host}: the Claude account's usage has been unknown "
-                           f"for {_minutes(now - self.unknown_since)}")
+                           f"for {_minutes(now - self.unknown_since)}; its login may be gone")
             return
         self.unknown_since = None
         self.said.discard("usage-unknown")
+        if not self.cfg.accounts:
+            return
         top = max(u for u, _ in windows)
         try:
             live = live_account()
