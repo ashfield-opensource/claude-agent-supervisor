@@ -64,6 +64,7 @@ import socket
 import subprocess
 import sys
 import time
+import typing
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
@@ -2377,17 +2378,31 @@ def _auth_delete(cfg: Config, name: str) -> None:
 # --- account usage ---------------------------------------------------------------------
 #
 # With AGENTS_ACCOUNTS, the supervisor reads the live account's usage every
-# USAGE_EVERY_S and, once any window reaches AGENTS_USAGE_ALERT_AT percent,
-# alerts once, naming the saved accounts in that list and what it knows of
+# USAGE_EVERY_S and, once a window that stops work reaches AGENTS_USAGE_ALERT_AT
+# percent, alerts once, naming the saved accounts in that list and what it knows of
 # each. A person picks one and switches with `auth NAME`; the supervisor never
 # switches by itself (the owner's choice, 2026-12-05; automatic rotation may
 # come later). The access token goes in a request header and nowhere else: not
 # argv, a log line or an alert. A failed read is logged by its type only.
 #
+# Which windows count (the names are those of the usage reply, which Claude
+# Code's /usage shows as "Current session" and "Current week (all models)"):
+# only PLAN_WINDOWS stop all work. When one of them is used up, the usage
+# credits window (extra_usage) decides: work goes on while it is enabled, can
+# pay and isn't at its own limit (its percentage is null without one), which
+# is "near" (1), not "at the limit" (2). Either plan window may be null: a
+# seat can have no 5-hour window (seen in a real reply, 2026-12-16). A per-model window
+# (MODEL_WINDOWS, e.g. Opus or Sonnet only) is named in the log but never
+# counts by itself, nor does any window name the supervisor doesn't know,
+# since Anthropic may add one at any time; each unknown name is logged once.
+# A reply with no plan window is "unknown" (3), never "ok".
+#
 # With AGENTS_USAGE_PUSH_URL, each read's outcome is also POSTed there as
-# {"generated": <unix seconds>, "state": N}: 0 ok, 1 at AGENTS_USAGE_ALERT_AT,
-# 2 at 100% or while any agent's screen shows a spend or usage limit, 3 unknown
-# (the read failed). No account name and no other key.
+# {"generated": <unix seconds>, "state": N}: 0 ok, 1 at AGENTS_USAGE_ALERT_AT
+# (or working on usage credits), 2 at the limit or while any agent's screen
+# shows a spend or usage limit, 3 unknown (the read failed, or had no plan
+# window). No account name and no other key. Each change of state is logged
+# with every window's name, level and reset; never the token.
 # The bearer token is read from AGENTS_USAGE_PUSH_TOKEN_FILE at each push and
 # goes in the header only; a failed push is logged by its type only.
 
@@ -2404,6 +2419,10 @@ ACCOUNTS_FILE = "accounts.json"
 PUSH_TIMEOUT_S = 10.0
 PUSH_MIN_GAP_S = 60.0
 PUSH_TOKEN_RE = re.compile(r"[0-9a-f]{64}")
+# The usage reply's windows, by what they mean for the agents' work.
+PLAN_WINDOWS = {"five_hour": "its 5-hour window", "seven_day": "its weekly window (all models)"}
+CREDITS_WINDOW = "extra_usage"
+MODEL_WINDOWS = ("seven_day_opus", "seven_day_sonnet")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -2425,9 +2444,31 @@ def _epoch(value) -> float | None:
         return None
 
 
-def read_usage(opener=None) -> list[tuple[float, float | None]] | None:
-    """[(utilization percent, reset time or None)] for each usage window of
-    the live account, or None when it can't be read (logged by type only)."""
+def _clock_text(at: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(at))
+
+
+class Window(typing.NamedTuple):
+    """One window of the usage reply: its name, percent used, reset (unix
+    seconds or None), and for the credits window whether it can pay for work
+    (its percentage is None when it has no limit)."""
+    name: str
+    used: float | None
+    resets: float | None = None
+    can_pay: bool | None = None
+
+
+class Usage(typing.NamedTuple):
+    state: int  # as pushed: 0 ok, 1 near, 2 at the limit, 3 unknown
+    top: float  # the highest plan window, percent
+    resets: list[float]  # the reset times of the plan windows at the mark
+    window: str  # the name of the highest plan window ("" if none)
+    on_credits: Window | None  # the credits window, while work runs on it
+
+
+def read_usage(opener=None) -> list[Window] | None:
+    """Every window of the live account's usage reply, or None when it can't
+    be read (logged by type only)."""
     oauth = read_json(_live_files()[1]).get("claudeAiOauth")
     token = oauth.get("accessToken") if isinstance(oauth, dict) else None
     if not isinstance(token, str) or not token:
@@ -2442,32 +2483,58 @@ def read_usage(opener=None) -> list[tuple[float, float | None]] | None:
         log(f"usage: read failed ({type(exc).__name__})")
         return None
     windows = []
-    for w in body.values() if isinstance(body, dict) else ():
-        u = w.get("utilization") if isinstance(w, dict) else None
-        if isinstance(u, (int, float)) and not isinstance(u, bool):
-            windows.append((float(u), _epoch(w.get("resets_at"))))
-    if not windows:
+    for name, w in body.items() if isinstance(body, dict) else ():
+        if not isinstance(w, dict):
+            continue
+        u = w.get("utilization")
+        u = float(u) if isinstance(u, (int, float)) and not isinstance(u, bool) else None
+        if name == CREDITS_WINDOW:
+            pays = (w.get("is_enabled") is True and not w.get("spend_limit_reached")
+                    and w.get("credits_can_pay") not in (False, "no")
+                    and (u is None or u < 100))
+            windows.append(Window(name, u, _epoch(w.get("resets_at")), pays))
+        elif u is not None:
+            windows.append(Window(str(name), u, _epoch(w.get("resets_at"))))
+    if all(w.name == CREDITS_WINDOW for w in windows):
         log("usage: read failed (no usage windows)")
         return None
     return windows
 
 
-def usage_state(windows: list[tuple[float, float | None]] | None, alert_at: float) -> int:
-    """The pushed state: 0 ok, 1 at the alert mark, 2 at the limit, 3 unknown."""
-    if windows is None:
-        return 3
-    top = max(u for u, _ in windows)
-    return 2 if top >= 100 else 1 if top >= alert_at else 0
+def assess_usage(windows: list[Window] | None, alert_at: float) -> Usage:
+    """What the windows mean for the agents' work (see the comment above)."""
+    plan = [w for w in windows or () if w.name in PLAN_WINDOWS]
+    if not plan:
+        return Usage(3, 0.0, [], "", None)
+    high = max(plan, key=lambda w: w.used)
+    resets = [w.resets for w in plan if w.used >= alert_at and w.resets]
+    if high.used >= 100:
+        credits = next((w for w in windows if w.name == CREDITS_WINDOW), None)
+        if credits and credits.can_pay:
+            return Usage(1, high.used, resets, high.name, credits)
+        return Usage(2, high.used, resets, high.name, None)
+    return Usage(1 if high.used >= alert_at else 0, high.used, resets, high.name, None)
+
+
+def usage_state(windows: list[Window] | None, alert_at: float) -> int:
+    """The pushed state: 0 ok, 1 near, 2 at the limit, 3 unknown."""
+    return assess_usage(windows, alert_at).state
+
+
+def describe_usage(windows: list[Window]) -> str:
+    """Every window's name, level and reset, for the log (no token, no account)."""
+    def one(w: Window) -> str:
+        text = w.name + ("" if w.used is None else f" {w.used:.0f}%")
+        if w.can_pay is not None:
+            text += " can pay" if w.can_pay else " can't pay"
+        return text + (f" (resets {_clock_text(w.resets)})" if w.resets else "")
+    return ", ".join(one(w) for w in windows)
 
 
 def bad_account_names(names: list[str]) -> int:
     """How many of ``names`` are not plain account names, or look like a
     login email, which an alert carrying it would leak."""
     return sum(1 for n in names if "@" in n or not ACCOUNT_RE.fullmatch(n))
-
-
-def _clock_text(at: float) -> str:
-    return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(at))
 
 
 class UsageWatch:
@@ -2481,6 +2548,7 @@ class UsageWatch:
         self.next_read = 0.0
         self.last_push = float("-inf")
         self.unknown_since: float | None = None
+        self.last_state: int | None = None  # the state last logged
         self.said: set[str] = set()  # alerts sent once until things change
         self.logged: set[str] = set()  # push problems logged once until fixed
         if cfg.push_url and not cfg.push_url.startswith("https://"):
@@ -2558,19 +2626,22 @@ class UsageWatch:
             return
         self.next_read = now + USAGE_EVERY_S
         windows = self.read()
-        self.push(2 if at_limit else usage_state(windows, self.cfg.alert_at), now)
-        if windows is None:
+        usage = assess_usage(windows, self.cfg.alert_at)
+        self._log_windows(windows, usage)
+        self.push(2 if at_limit else usage.state, now)
+        if usage.state == 3:
             self.unknown_since = self.unknown_since or now
             if now - self.unknown_since >= UNKNOWN_ALERT_S:
                 self._once("usage-unknown", "usage-unknown",
                            f"{self.cfg.host}: the Claude account's usage has been unknown "
-                           f"for {_minutes(now - self.unknown_since)}; its login may be gone")
+                           f"for {_minutes(now - self.unknown_since)}; "
+                           + ("its login may be gone" if windows is None else
+                              "the reply has no window the supervisor counts"))
             return
         self.unknown_since = None
         self.said.discard("usage-unknown")
         if not self.cfg.accounts:
             return
-        top = max(u for u, _ in windows)
         try:
             live = live_account()
         except SystemExit:  # a mixed pair: `auth` and a person sort that out
@@ -2579,13 +2650,12 @@ class UsageWatch:
         saved = saved_accounts()
         current = next((n for n, a in saved.items() if live and _uuid(a) == _uuid(live)), None)
         key = f"usage-high {current}"
-        if top < self.cfg.alert_at:
+        if usage.state == 0:
             self.said.discard(key)
             return
         used = {n: t for n, t in self._used_up().items() if t > now}
-        resets = [r for u, r in windows if u >= self.cfg.alert_at and r]
         if current:
-            used[current] = max(resets, default=now + NO_RESET_S)
+            used[current] = max(usage.resets, default=now + NO_RESET_S)
         self._save_used_up(used)
         shown = current if current in self.cfg.accounts else "the account in use"
         listed = []
@@ -2600,12 +2670,34 @@ class UsageWatch:
                 what = "usage unknown until in use"
             listed.append(f"{n} ({what})")
         if key not in self.said:
-            log(f"usage: {shown} at {top:.0f}%; alerting")
+            log(f"usage: {shown} at {usage.top:.0f}% of {usage.window}; alerting")
+        credits = usage.on_credits
         self._once("usage-high", key,
-                   f"{self.cfg.host}: {shown} is at {top:.0f}% of a usage window"
-                   + (f" (it resets {_clock_text(max(resets))})" if resets else "")
+                   f"{self.cfg.host}: {shown} is at {usage.top:.0f}% of "
+                   f"{PLAN_WINDOWS[usage.window]}"
+                   + (f" (it resets {_clock_text(max(usage.resets))})" if usage.resets else "")
+                   + ("; the agents now draw on usage credits" if credits else "")
+                   + (f" ({credits.used:.0f}% used)"
+                      if credits and credits.used is not None else "")
                    + ". Saved accounts: " + ", ".join(listed) + ". To move every agent: "
                    "`claude-agents auth NAME`.")
+
+    def _log_windows(self, windows: list[Window] | None, usage: Usage) -> None:
+        """Log every window when the state changes, and each unknown name once."""
+        for w in windows or ():
+            if (w.name not in PLAN_WINDOWS and w.name != CREDITS_WINDOW
+                    and w.name not in MODEL_WINDOWS):
+                self._log_once(f"window {w.name}",
+                               f"usage: window {w.name!r} isn't known; it doesn't count")
+        if usage.state == self.last_state:
+            return
+        self.last_state = usage.state
+        if windows is None:
+            log(f"usage: state {usage.state} (the read failed)")
+        elif usage.state == 3:
+            log(f"usage: state 3, no plan window in the reply: {describe_usage(windows)}")
+        else:
+            log(f"usage: state {usage.state}: {describe_usage(windows)}")
 
 
 def main(argv: list[str] | None = None) -> None:

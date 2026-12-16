@@ -298,8 +298,11 @@ didn't come back.
 reads the live account's usage every 5 minutes (`GET
 https://api.anthropic.com/api/oauth/usage`, with the live access token in
 the `Authorization` header only, through no proxy and following no
-redirect). When any usage window reaches `AGENTS_USAGE_ALERT_AT` percent
-(default 98), it alerts once through `AGENTS_ALERT_CMD` (`usage-high`, with
+redirect). Only the 5-hour window and the weekly window for all models
+count, since only they stop all work; a full per-model window, a full usage
+credits window while the plan has room, or a window it doesn't know is named
+in the log and no more. When one that counts reaches `AGENTS_USAGE_ALERT_AT`
+percent (default 98), it alerts once through `AGENTS_ALERT_CMD` (`usage-high`, with
 `$ALERT_AGENT` empty), naming the account in use, when its window resets,
 and each listed account with what it knows of it: in use, used up until a
 time (an account it saw at the mark while in use, until its window resets;
@@ -319,9 +322,11 @@ work-1`). Unset: no reads.
 **Pushing the usage state.** With `AGENTS_USAGE_PUSH_URL` (an `https://`
 URL; any other turns it off with a log line), each usage read, every 5
 minutes, also POSTs `{"generated": <unix seconds>, "state": N}` there, with
-N 0 when every window is below `AGENTS_USAGE_ALERT_AT`, 1 at or above it, 2
-at 100% or while any agent's screen shows a spend or usage limit, and 3 when
-the read failed. It carries no account name and no other
+N 0 when every window that counts is below `AGENTS_USAGE_ALERT_AT`, 1 at or
+above it (or at 100% with usage credits still to draw on), 2 at 100% without
+any or while any agent's screen shows a spend or usage limit, and 3 when the
+read failed or had neither window. Each change of state is logged with every
+window's name, level and reset. It carries no account name and no other
 key. It reads usage even without `AGENTS_ACCOUNTS`, which only adds the
 alert. The bearer token is 64 hex digits (32 random bytes) in
 `AGENTS_USAGE_PUSH_TOKEN_FILE` (default

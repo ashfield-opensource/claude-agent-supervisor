@@ -1679,12 +1679,17 @@ def rot(auth_home: Path, monkeypatch):
 
     def make(accounts=("a", "b", "c"), **kw):
         cfg = _cfg(auth_home, alert_cmd="true", host="host1", accounts=list(accounts), **kw)
-        usage = {"windows": [(10.0, None)]}
+        usage = {"windows": _w((10.0, None))}
         clock = _Clock()
         w = ca.UsageWatch(cfg, read=lambda: usage["windows"], clock=clock)
         w.switched = switched
         return w, alerts, clock, usage
     return make
+
+
+def _w(*pairs):
+    """Plan windows (the 5-hour, then the weekly) at these (percent, reset)."""
+    return [ca.Window(n, float(u), r) for n, (u, r) in zip(ca.PLAN_WINDOWS, pairs)]
 
 
 def _live_name() -> str:
@@ -1698,15 +1703,15 @@ def _tick(r, clock, agents=()) -> None:
 
 def test_it_alerts_at_the_threshold_and_never_switches(rot) -> None:
     r, alerts, clock, usage = rot()
-    usage["windows"] = [(97.9, None), (50.0, None)]
+    usage["windows"] = _w((97.9, None), (50.0, None))
     _tick(r, clock)
     assert alerts.sent == []
     reset = clock.now + 7200
-    usage["windows"] = [(98.0, reset), (50.0, None)]
+    usage["windows"] = _w((98.0, reset), (50.0, None))
     _tick(r, clock)
     [(event, text)] = alerts.sent
     assert event == "usage-high"
-    assert text == (f"host1: a is at 98% of a usage window (it resets {ca._clock_text(reset)})."
+    assert text == (f"host1: a is at 98% of its 5-hour window (it resets {ca._clock_text(reset)})."
                     " Saved accounts: a (in use), b (usage unknown until in use), "
                     "c (usage unknown until in use). To move every agent: "
                     "`claude-agents auth NAME`.")
@@ -1715,13 +1720,13 @@ def test_it_alerts_at_the_threshold_and_never_switches(rot) -> None:
 
 def test_once_per_window_and_again_after_it_drops(rot) -> None:
     r, alerts, clock, usage = rot()
-    usage["windows"] = [(99.0, None)]
+    usage["windows"] = _w((99.0, None))
     for _ in range(3):
         _tick(r, clock)
     assert len(alerts.sent) == 1
-    usage["windows"] = [(20.0, None)]
+    usage["windows"] = _w((20.0, None))
     _tick(r, clock)
-    usage["windows"] = [(99.0, None)]
+    usage["windows"] = _w((99.0, None))
     _tick(r, clock)
     assert len(alerts.sent) == 2
 
@@ -1729,7 +1734,7 @@ def test_once_per_window_and_again_after_it_drops(rot) -> None:
 def test_a_used_up_account_is_named_so_after_a_switch_by_hand(rot) -> None:
     r, alerts, clock, usage = rot()
     reset = clock.now + 7200
-    usage["windows"] = [(99.0, reset)]
+    usage["windows"] = _w((99.0, reset))
     _tick(r, clock)
     # A person switches to b by hand (`auth b`), and b fills up too.
     conf_p, cred_p = ca._live_files()
@@ -1744,7 +1749,7 @@ def test_a_used_up_account_is_named_so_after_a_switch_by_hand(rot) -> None:
 
 def test_a_name_not_saved_is_said_to_be(rot) -> None:
     r, alerts, clock, usage = rot(accounts=("a", "d"))
-    usage["windows"] = [(99.0, None)]
+    usage["windows"] = _w((99.0, None))
     _tick(r, clock)
     assert "d (not saved)" in alerts.sent[0][1]
 
@@ -1768,7 +1773,7 @@ def test_unknown_usage_alerts_once_at_the_second_failed_read(rot) -> None:
         _tick(r, clock)
     assert alerts.sent == [("usage-unknown", "host1: the Claude account's usage has been "
                             "unknown for 5 min; its login may be gone")]
-    usage["windows"] = [(5.0, None)]
+    usage["windows"] = _w((5.0, None))
     _tick(r, clock)
     usage["windows"] = None
     _tick(r, clock)
@@ -1783,10 +1788,19 @@ def test_unknown_usage_alerts_without_accounts_too(tmp_path: Path, monkeypatch) 
     assert [e for e, _ in ca.send_alert.sent] == ["usage-unknown"]
 
 
+def test_a_reply_with_no_plan_window_doesnt_blame_the_login(rot) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = [ca.Window("seven_day_opus", 3.0)]
+    _tick(r, clock)
+    _tick(r, clock)
+    assert alerts.sent == [("usage-unknown", "host1: the Claude account's usage has been unknown "
+                            "for 5 min; the reply has no window the supervisor counts")]
+
+
 def test_no_second_read_until_the_interval(rot) -> None:
     r, alerts, clock, usage = rot()
     reads = []
-    r.read = lambda: reads.append(1) or [(10.0, None)]
+    r.read = lambda: reads.append(1) or _w((10.0, None))
     _tick(r, clock)
     r.check([])
     r.check([])
@@ -1798,7 +1812,7 @@ def test_email_shaped_names_turn_alerts_off(rot, capsys) -> None:
     assert r.cfg.accounts == []
     out = capsys.readouterr().out
     assert "1 name(s)" in out and "example.com" not in out
-    usage["windows"] = [(99.0, None)]
+    usage["windows"] = _w((99.0, None))
     _tick(r, clock)
     assert alerts.sent == []
 
@@ -1828,7 +1842,8 @@ def test_the_read_sends_the_token_in_a_header_only(auth_home: Path) -> None:
     op = _Opener({"five_hour": {"utilization": 42.0, "resets_at": "2026-12-04T20:00:00Z"},
                   "seven_day": {"utilization": 7, "resets_at": None}, "other": None})
     got = ca.read_usage(op)
-    assert got == [(42.0, ca._epoch("2026-12-04T20:00:00Z")), (7.0, None)]
+    assert got == [ca.Window("five_hour", 42.0, ca._epoch("2026-12-04T20:00:00Z")),
+                   ca.Window("seven_day", 7.0, None)]
     req = op.requests[0]
     assert req.full_url == ca.USAGE_URL and "secret-access" not in req.full_url
     assert req.get_header("Authorization") == "Bearer secret-access"
@@ -1858,7 +1873,7 @@ def test_the_opener_follows_no_redirect_and_no_proxy(monkeypatch) -> None:
 def test_the_token_is_never_in_an_alert_or_log(rot, capsys) -> None:
     r, alerts, clock, usage = rot()
     _with_access_token("secret-access")
-    usage["windows"] = [(99.0, None)]
+    usage["windows"] = _w((99.0, None))
     _tick(r, clock)
     usage["windows"] = None
     for _ in range(20):
@@ -1893,7 +1908,7 @@ def _pusher(tmp_path: Path, monkeypatch, *, accounts=(), url="https://inbox.inva
         tf.write_text(token + "\n")
         tf.chmod(mode)
     cfg = _cfg(tmp_path, accounts=list(accounts), push_url=url, push_token_file=tf)
-    usage = {"windows": [(10.0, None)]}
+    usage = {"windows": _w((10.0, None))}
     clock = _Clock()
     op = _PushOpener()
     w = ca.UsageWatch(cfg, read=lambda: usage["windows"], clock=clock, push_opener=op)
@@ -1906,7 +1921,7 @@ def _pushed(op) -> list[dict]:
 
 def test_each_read_pushes_its_state_without_accounts(tmp_path: Path, monkeypatch) -> None:
     w, op, clock, usage = _pusher(tmp_path, monkeypatch)
-    for windows in ([(10.0, None)], [(98.0, None), (5.0, None)], [(100.0, None)], None):
+    for windows in (_w((10.0, None)), _w((98.0, None), (5.0, None)), _w((100.0, None)), None):
         usage["windows"] = windows
         _tick(w, clock)
     assert [p["state"] for p in _pushed(op)] == [0, 1, 2, 3]
@@ -1921,10 +1936,114 @@ def test_each_read_pushes_its_state_without_accounts(tmp_path: Path, monkeypatch
 
 
 def test_the_mark_follows_the_alert_setting(tmp_path: Path, monkeypatch) -> None:
-    assert ca.usage_state([(89.9, None)], 90.0) == 0
-    assert ca.usage_state([(90.0, None)], 90.0) == 1
-    assert ca.usage_state([(20.0, None), (100.0, None)], 90.0) == 2
+    assert ca.usage_state(_w((89.9, None)), 90.0) == 0
+    assert ca.usage_state(_w((90.0, None)), 90.0) == 1
+    assert ca.usage_state(_w((20.0, None), (100.0, None)), 90.0) == 2
     assert ca.usage_state(None, 90.0) == 3
+
+
+def _reply_shape(five=10.0, week=10.0, opus=None, sonnet=None, credits=None,
+                 credits_on=True, can_pay="yes", reached=False, **other):
+    """A reply of the shape read on 2026-12-16 (the fields that matter and the
+    lists that don't; figures made up). five=None: a seat with no 5-hour window."""
+    body = {"five_hour": None if five is None else {"utilization": five,
+                                                    "resets_at": "2026-12-16T15:00:00Z"},
+            "seven_day": {"utilization": week, "resets_at": "2026-12-20T08:00:00Z"},
+            "seven_day_oauth_apps": None,
+            "seven_day_opus": None if opus is None else {"utilization": opus,
+                                                         "resets_at": "2026-12-20T08:00:00Z"},
+            "seven_day_sonnet": None if sonnet is None else {"utilization": sonnet,
+                                                             "resets_at": None},
+            "extra_usage": {"is_enabled": credits_on, "monthly_limit": 5000,
+                            "used_credits": 0 if credits is None else credits * 50,
+                            "utilization": credits, "credits_can_pay": can_pay,
+                            "spend_limit_reached": reached},
+            "limits": [{"group": "weekly", "kind": "weekly_all", "percent": week}],
+            "spend": {"percent": 0, "enabled": credits_on},
+            "member_dashboard_available": True}
+    body.update(other)
+    return body
+
+
+def _assess(auth_home: Path, **kw) -> "ca.Usage":
+    _login(auth_home, "uuid-a", "tok-a")
+    _with_access_token("secret-access")
+    return ca.assess_usage(ca.read_usage(_Opener(_reply_shape(**kw))), 98.0)
+
+
+def test_only_the_plan_windows_stop_work(auth_home: Path) -> None:
+    # The credits cap full while the plan has room: work goes on, so ok.
+    assert _assess(auth_home, credits=100.0).state == 0
+    # A plan window full and no usage credits to fall back on: at the limit.
+    assert _assess(auth_home, five=100.0, credits_on=False).state == 2
+    assert _assess(auth_home, week=100.0, credits=None, credits_on=False).state == 2
+    # Both full: at the limit.
+    u = _assess(auth_home, week=100.0, credits=100.0)
+    assert (u.state, u.window, u.top) == (2, "seven_day", 100.0)
+    # A per-model window full by itself: ok (it's named in the log, below).
+    assert _assess(auth_home, opus=100.0, sonnet=100.0).state == 0
+    # A plan window at the mark: near.
+    assert _assess(auth_home, five=98.0).state == 1
+
+
+def test_a_full_plan_window_with_usage_credits_left_is_near(auth_home: Path) -> None:
+    u = _assess(auth_home, five=100.0, credits=12.0)
+    assert u.state == 1 and u.on_credits and u.on_credits.used == 12.0
+
+
+def test_credits_count_only_while_they_can_pay(auth_home: Path) -> None:
+    full = {"five": None, "week": 100.0}  # a seat with no 5-hour window
+    # No limit of their own: no percentage, and they pay.
+    u = _assess(auth_home, **full)
+    assert (u.state, u.window, u.on_credits.used) == (1, "seven_day", None)
+    for cannot in ({"credits_on": False}, {"can_pay": "no"}, {"reached": True},
+                   {"credits": 100.0}):
+        assert _assess(auth_home, **full, **cannot).state == 2, cannot
+    assert _assess(auth_home, five=None, week=90.0, credits_on=False, can_pay="no").state == 0
+
+
+def test_no_plan_window_in_the_reply_is_unknown_never_ok(auth_home: Path) -> None:
+    _login(auth_home, "uuid-a", "tok-a")
+    _with_access_token("secret-access")
+    w = ca.read_usage(_Opener({"seven_day_opus": {"utilization": 3.0, "resets_at": None},
+                               "extra_usage": {"is_enabled": True, "utilization": 1.0}}))
+    assert w and ca.assess_usage(w, 98.0).state == 3
+    assert ca.usage_state(None, 98.0) == 3
+
+
+def test_windows_are_logged_on_a_change_of_state_and_unknown_names_once(
+        auth_home: Path, monkeypatch, capsys) -> None:
+    w, op, clock, usage = _pusher(auth_home, monkeypatch)
+    _login(auth_home, "uuid-a", "tok-a")
+    _with_access_token("secret-access")
+    windows = ca.read_usage(_Opener(_reply_shape(opus=100.0, credits=5.0, seven_day_new={"utilization": 100})))
+    usage["windows"] = windows
+    for _ in range(3):
+        _tick(w, clock)
+    out = capsys.readouterr().out
+    assert out.count("usage: state 0: five_hour 10% (resets 2026-12-16 15:00Z)") == 1
+    assert "seven_day_opus 100%" in out and "extra_usage" in out
+    assert out.count("'seven_day_new' isn't known") == 1
+    assert "secret" not in out and [p["state"] for p in _pushed(op)] == [0, 0, 0]
+    usage["windows"] = ca.read_usage(_Opener(_reply_shape(five=100.0, credits_on=False)))
+    _tick(w, clock)
+    assert "usage: state 2: five_hour 100%" in capsys.readouterr().out
+
+
+def test_the_alert_says_when_work_runs_on_usage_credits(rot) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = _w((100.0, None)) + [ca.Window("extra_usage", 40.0, None, True)]
+    _tick(r, clock)
+    [(event, text)] = alerts.sent
+    assert text.startswith("host1: a is at 100% of its 5-hour window; the agents now draw "
+                           "on usage credits (40% used). Saved accounts:")
+
+
+def test_a_per_model_window_alone_never_alerts(rot) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = _w((10.0, None)) + [ca.Window("seven_day_opus", 100.0, None)]
+    _tick(r, clock)
+    assert alerts.sent == []
 
 
 def test_it_pushes_at_most_once_a_minute(tmp_path: Path, monkeypatch) -> None:
@@ -1987,7 +2106,7 @@ def test_the_push_carries_no_account_name(rot, tmp_path: Path, monkeypatch) -> N
     tf.chmod(0o600)
     r.cfg.push_url, r.cfg.push_token_file = "https://inbox.invalid/push", tf
     r.push_opener = op = _PushOpener()
-    usage["windows"] = [(99.0, None)]
+    usage["windows"] = _w((99.0, None))
     _tick(r, clock)
     assert [p["state"] for p in _pushed(op)] == [1]
     assert alerts.sent and alerts.sent[0][0] == "usage-high"
@@ -2478,7 +2597,7 @@ def test_the_tick_tracks_limits_and_tells_the_usage_push(home: Path, monkeypatch
 
 def test_an_agent_at_a_limit_pushes_state_2(tmp_path: Path, monkeypatch) -> None:
     w, op, clock, usage = _pusher(tmp_path, monkeypatch)
-    usage["windows"] = [(10.0, None)]
+    usage["windows"] = _w((10.0, None))
     clock.now += ca.USAGE_EVERY_S
     w.check([], at_limit=True)
     usage["windows"] = None
