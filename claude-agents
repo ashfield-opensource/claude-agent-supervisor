@@ -2195,10 +2195,15 @@ _USAGE_LIMIT = re.compile(_LIMIT_LEAD + r"(?:(?:claude\s+)?(?:usage|session|week
 
 
 SIGN_IN = "sign-in"
-# Claude Code 2.1.347's texts: each is a state, then "Please run /login".
+# Claude Code 2.1.348's texts: a state, "Please run /login", then the end of the
+# line, "·", "to sign in again" or "in Claude Code"; or "Please run /login"
+# first and then "· API Error". Anything else after it is a sentence quoting
+# it, which wrapping can put at the start of a line.
 _SIGN_IN = re.compile(_LIMIT_LEAD + r"(?:(?:not logged in|(?:login|session) (?:has )?expired"
                       r"|login reached its time limit|oauth token (?:revoked|(?:has )?expired))"
-                      r"\W+(?:please )?run /login\b|please run /login\b)", re.IGNORECASE)
+                      r"\W+(?:please )?run /login\s*(?:·|$|to sign in again\b|in claude code\b)"
+                      r"|please run /login\s*·\s*api error\b)",
+                      re.IGNORECASE)
 # The status line under the prompt says it too, right-aligned, before any
 # message has failed, so an idle agent counts.
 _SIGN_IN_FOOTER = re.compile(r"(?:^|\s{2,})not logged in\W+run /login\s*$", re.IGNORECASE)

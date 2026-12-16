@@ -2525,6 +2525,12 @@ USAGE_HIT = "  ⎿  You've hit your limit · resets 3pm (UTC)\n\n> \n  ? for sho
     ("  ⎿  Login reached its time limit · Please run /login\n> \n", "sign-in"),
     ("  ⎿  Please run /login · API Error: 401\n> \n", "sign-in"),
     ("⏺ The log says Not logged in · Please run /login, so I waited.\n> \n", None),
+    ("  ⎿  Session expired. Please run /login to sign in again.\n> \n", "sign-in"),
+    ("  ⎿  Not logged in · Please run /login in Claude Code in a terminal\n> \n", "sign-in"),
+    # Quoted, and wrapped so that the quote starts a line.
+    ("⏺ Open any agent's session; if it says\n  Please run /login, sign in.\n> \n", None),
+    ("⏺ Open any agent's session; if it says\n  Please run /login\n> \n", None),
+    ("⏺ The screen said\n  Not logged in · Please run /login, so I waited.\n> \n", None),
     ("⏺ Not logged in to the registry, so I skipped it.\n> \n", None),
     ("> \n", None),
     (None, None),

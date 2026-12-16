@@ -448,7 +448,9 @@ conversation and session ID. Use it from then on.
 
 ## Tests
 
-`python3 -m pytest tests` (standard library only; needs pytest and git).
+`HOME=$(mktemp -d) python3 -m pytest tests` (standard library only; needs
+pytest and git). The empty home matters: tests/conftest.py refuses tests that
+touch the machine's real login, but it can't see into a child process.
 These cover what the supervisor decides, and `adopt`/`retire` against real
 git worktrees. It has also been exercised end to end under systemd (Claude
 Code 2.1.281): adding agents, channel delivery, forks, supervisor restart,
