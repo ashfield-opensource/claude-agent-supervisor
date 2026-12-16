@@ -6,7 +6,9 @@ Two layers, for both test files:
 - HOME and every variable the paths come from point into a temporary folder,
   from before any test is collected, and afresh for each test;
 - whatever a test does to those variables, an audit hook refuses to open,
-  move or delete the real files, and one attempt stops the whole run.
+  move or delete the real files or a folder that holds them, and one attempt
+  stops the whole run. (A child process isn't covered by the hook; it gets the
+  redirected variables.)
 """
 
 from __future__ import annotations
@@ -43,22 +45,41 @@ class RealLoginTouched(BaseException):
     """Not an Exception, so no `except Exception` or `except OSError` hides it."""
 
 
-def is_real(path) -> bool:
+# Events that take a whole folder along, so a folder above a real file counts.
+_WHOLE = ("os.rename", "os.rmdir", "shutil.rmtree", "shutil.move")
+# Each event's paths, as (path's place, its dir_fd's place or None) in the args.
+_EVENTS = {"open": [(0, None)], "os.truncate": [(0, None)], "os.chmod": [(0, 2)],
+           "os.chown": [(0, 3)], "os.utime": [(0, 3)],
+           "os.mkdir": [(0, 2)], "os.remove": [(0, 1)], "os.rmdir": [(0, 1)],
+           "os.rename": [(0, 2), (1, 3)], "os.link": [(0, 2), (1, 3)], "os.symlink": [(1, 2)],
+           "shutil.rmtree": [(0, 1)], "shutil.move": [(0, None), (1, None)]}
+
+
+def is_real(path, dir_fd=None, whole: bool = False) -> bool:
+    """Whether ``path`` is one of this machine's real files, or, with
+    ``whole``, a folder that holds one."""
     try:
+        name = (os.readlink(f"/proc/self/fd/{path}") if isinstance(path, int)
+                else os.fsdecode(path))
+        if isinstance(dir_fd, int) and dir_fd >= 0:
+            name = os.path.join(os.readlink(f"/proc/self/fd/{dir_fd}"), name)
         # The folder is resolved, not the last part: a rename replaces a link.
-        p = Path(os.path.abspath(os.fsdecode(path)))
+        p = Path(os.path.abspath(name))
         full = os.path.join(os.path.realpath(p.parent), p.name)
-    except (TypeError, ValueError):  # an open file descriptor
+    except (TypeError, ValueError, OSError):  # not a path (a pipe, a closed descriptor)
         return False
-    return (full in _FILES or os.path.realpath(full) in _FILES
-            or (full + os.sep).startswith(_DIRS) or full.startswith(_ACCOUNTS))
+    if (full in _FILES or os.path.realpath(full) in _FILES
+            or (full + os.sep).startswith(_DIRS) or full.startswith(_ACCOUNTS)):
+        return True
+    return whole and any(real.startswith(full.rstrip(os.sep) + os.sep)
+                         for real in (*_FILES, *_DIRS, *_ACCOUNTS))
 
 
 def _hook(event: str, args: tuple) -> None:
-    if event in ("open", "os.remove", "os.rename", "os.truncate", "os.link", "os.symlink",
-                 "os.mkdir", "os.rmdir", "os.chmod"):
-        for a in args[:2 if event in ("os.rename", "os.link", "os.symlink") else 1]:
-            if is_real(a):
+    if event in _EVENTS:
+        for at, fd_at in _EVENTS[event]:
+            fd = args[fd_at] if fd_at is not None and fd_at < len(args) else None
+            if at < len(args) and is_real(args[at], fd, event in _WHOLE):
                 _touched.append(event)
                 raise RealLoginTouched(f"a test tried to {event} a real login, state or "
                                        "settings file of this machine")
