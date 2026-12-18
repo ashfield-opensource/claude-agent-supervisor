@@ -1703,15 +1703,15 @@ def _tick(r, clock, agents=()) -> None:
 
 def test_it_alerts_at_the_threshold_and_never_switches(rot) -> None:
     r, alerts, clock, usage = rot()
-    usage["windows"] = _w((97.9, None), (50.0, None))
+    usage["windows"] = _w((89.9, None), (50.0, None))
     _tick(r, clock)
     assert alerts.sent == []
     reset = clock.now + 7200
-    usage["windows"] = _w((98.0, reset), (50.0, None))
+    usage["windows"] = _w((90.0, reset), (50.0, None))
     _tick(r, clock)
     [(event, text)] = alerts.sent
     assert event == "usage-high"
-    assert text == (f"host1: a is at 98% of its 5-hour window (it resets {ca._clock_text(reset)})."
+    assert text == (f"host1: a is at 90% of its 5-hour window (it resets {ca._clock_text(reset)})."
                     " Saved accounts: a (in use), b (usage unknown until in use), "
                     "c (usage unknown until in use). To move every agent: "
                     "`claude-agents auth NAME`.")
@@ -1755,13 +1755,13 @@ def test_a_name_not_saved_is_said_to_be(rot) -> None:
 
 
 def test_the_threshold_is_configurable(rot, tmp_path: Path) -> None:
-    (tmp_path / "c.env").write_text("AGENTS_ACCOUNTS=a, b\nAGENTS_USAGE_ALERT_AT=90\n")
+    (tmp_path / "c.env").write_text("AGENTS_ACCOUNTS=a, b\nAGENTS_USAGE_ALERT_AT=95\n")
     cfg = ca.load_config(tmp_path / "c.env")
-    assert (cfg.accounts, cfg.alert_at) == (["a", "b"], 90.0)
+    assert (cfg.accounts, cfg.alert_at) == (["a", "b"], 95.0)
     assert ca.load_config(tmp_path / "none.env").accounts == []
     for bad in ("high", "0", "150"):
         (tmp_path / "b.env").write_text(f"AGENTS_ACCOUNTS=a\nAGENTS_USAGE_ALERT_AT={bad}\n")
-        assert ca.load_config(tmp_path / "b.env").alert_at == 98.0
+        assert ca.load_config(tmp_path / "b.env").alert_at == 90.0
 
 
 def test_unknown_usage_alerts_once_at_the_second_failed_read(rot) -> None:
@@ -1925,7 +1925,8 @@ def test_each_read_pushes_its_state_without_accounts(tmp_path: Path, monkeypatch
         usage["windows"] = windows
         _tick(w, clock)
     assert [p["state"] for p in _pushed(op)] == [0, 1, 2, 3]
-    assert all(set(p) == {"generated", "state"} for p in _pushed(op))
+    assert [set(p) - {"generated", "state"} for p in _pushed(op)] == [
+        set(), {"window"}, {"window"}, set()]  # no reset given here
     assert _pushed(op)[0]["generated"] == int(clock.now - 3 * ca.USAGE_EVERY_S)
     req = op.requests[0]
     assert req.get_method() == "POST" and req.full_url == "https://inbox.invalid/push"
@@ -2612,3 +2613,122 @@ def test_an_agent_at_a_limit_pushes_state_2(tmp_path: Path, monkeypatch) -> None
     clock.now += ca.USAGE_EVERY_S
     w.check([])
     assert [p["state"] for p in _pushed(op)] == [2, 2, 3]
+
+
+# --- which window set the pushed state ------------------------------------
+
+
+def test_the_push_names_the_window_that_set_the_state(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    session_reset, week_reset = 1_800_000_000.0, 1_800_200_000.0
+    for windows in (_w((10.0, session_reset), (20.0, week_reset)),
+                    _w((99.0, session_reset), (77.0, week_reset)),   # a 5-hour window near its end
+                    _w((100.0, session_reset), (77.0, week_reset)),  # and full
+                    _w((40.0, session_reset), (98.0, week_reset)),
+                    _w((40.0, session_reset), (100.0, week_reset)),
+                    _w((100.0, session_reset), (100.0, week_reset))):  # a tie: weekly
+        usage["windows"] = windows
+        _tick(w, clock)
+    assert [{k: v for k, v in p.items() if k != "generated"} for p in _pushed(op)] == [
+        {"state": 0},
+        {"state": 1, "window": 1, "resets": int(session_reset)},
+        {"state": 2, "window": 1, "resets": int(session_reset)},
+        {"state": 1, "window": 2, "resets": int(week_reset)},
+        {"state": 2, "window": 2, "resets": int(week_reset)},
+        {"state": 2, "window": 2, "resets": int(week_reset)},
+    ]
+    assert all(isinstance(v, int) for p in _pushed(op) for v in p.values())
+
+
+def test_a_screen_limit_names_the_near_window_or_spend(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    usage["windows"] = _w((99.0, 1_800_000_000.0), (77.0, None))
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)  # the 5-hour window, filled between reads
+    usage["windows"] = _w((10.0, 1_800_000_000.0), (20.0, None))
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)  # no window near: the seat's spend
+    usage["windows"] = None
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)  # an unreadable usage and a screen limit: spend too
+    assert [{k: v for k, v in p.items() if k != "generated"} for p in _pushed(op)] == [
+        {"state": 2, "window": 1, "resets": 1_800_000_000},
+        {"state": 2, "window": 3},
+        {"state": 2, "window": 3},
+    ]
+
+
+def test_a_credits_paid_full_window_pushes_1_with_that_window(tmp_path: Path,
+                                                               monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    usage["windows"] = _w((100.0, 1_800_000_000.0), (50.0, None)) + [
+        ca.Window(ca.CREDITS_WINDOW, 10.0, None, True)]
+    _tick(w, clock)
+    assert {k: v for k, v in _pushed(op)[0].items() if k != "generated"} == {
+        "state": 1, "window": 1, "resets": 1_800_000_000}
+
+
+# --- the "near" mark: max(AGENTS_USAGE_ALERT_AT, 3 hours left at the rate) ------
+
+
+def test_the_near_mark_needs_an_hour_of_rising_readings() -> None:
+    assert ca.near_mark(90.0) == 90.0 and ca.near_mark(90.0, [(0.0, 10.0)]) == 90.0
+    assert ca.near_mark(90.0, [(0.0, 10.0), (3599.0, 11.0)]) == 90.0  # under an hour
+    assert ca.near_mark(90.0, [(0.0, 50.0), (7200.0, 50.0)]) == 90.0  # flat
+    assert ca.near_mark(90.0, [(0.0, 50.0), (7200.0, 40.0)]) == 90.0  # falling
+    # 1% an hour: 3 hours' room is 97%.
+    assert ca.near_mark(90.0, [(0.0, 50.0), (1800.0, 99.0), (36000.0, 60.0)]) == 97.0
+    # 10% an hour or faster: never below the floor.
+    assert ca.near_mark(90.0, [(0.0, 10.0), (3600.0, 20.0)]) == 90.0
+    assert ca.near_mark(80.0, [(0.0, 10.0), (3600.0, 15.0)]) == 85.0
+
+
+def test_the_default_floor_is_90(tmp_path: Path, monkeypatch) -> None:
+    assert ca._alert_at("x") == 90.0
+    assert ca.load_config(tmp_path / "none.env").alert_at == 90.0
+
+
+def test_a_slow_window_is_near_later_and_a_reset_starts_again(tmp_path: Path,
+                                                              monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    level = 80.0
+    for _ in range(145):  # twelve hours at 1% an hour (1/12 % a read), to 92%
+        usage["windows"] = _w((10.0, None), (level, None))
+        _tick(w, clock)
+        level += 1 / 12
+    # 90% and over, but at 1%/h it is near only at 97%.
+    assert {p["state"] for p in _pushed(op)} == {0} and level > 92
+    usage["windows"] = _w((10.0, None), (97.5, None))
+    _tick(w, clock)
+    assert _pushed(op)[-1]["state"] == 1
+    usage["windows"] = _w((10.0, None), (5.0, None))  # reset
+    _tick(w, clock)
+    usage["windows"] = _w((10.0, None), (92.0, None))
+    _tick(w, clock)
+    assert [p["state"] for p in _pushed(op)][-2:] == [0, 1]  # no rate yet: the floor
+
+
+def test_readings_older_than_a_day_are_dropped(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    usage["windows"] = _w((10.0, None), (0.0, None))
+    _tick(w, clock)
+    clock.now += ca.RATE_KEEP_S
+    usage["windows"] = _w((10.0, None), (91.0, None))
+    _tick(w, clock)
+    assert len(w.readings["seven_day"]) == 1
+    assert _pushed(op)[-1]["state"] == 1
+
+
+def test_a_screen_limit_names_a_window_only_when_it_is_all_but_full(tmp_path: Path,
+                                                                     monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    for five in (91.0, 97.9, 98.0, 99.0):
+        usage["windows"] = _w((five, 1_800_000_000.0), (20.0, None))
+        clock.now += ca.USAGE_EVERY_S
+        w.check([], at_limit=True)
+    assert [{k: v for k, v in p.items() if k != "generated"} for p in _pushed(op)] == [
+        {"state": 2, "window": 3},  # near, but a screen limit at 91% is the spend
+        {"state": 2, "window": 3},
+        {"state": 2, "window": 1, "resets": 1_800_000_000},
+        {"state": 2, "window": 1, "resets": 1_800_000_000},
+    ]

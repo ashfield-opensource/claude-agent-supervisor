@@ -128,7 +128,7 @@ class Config:
     # AGENTS_ACCOUNTS: the saved accounts a usage alert names, in order; [] is off.
     accounts: list[str] = field(default_factory=list)
     # AGENTS_USAGE_ALERT_AT: the usage (percent of any window) that alerts.
-    alert_at: float = 98.0
+    alert_at: float = 90.0
     # AGENTS_USAGE_PUSH_URL: where each usage read's state is POSTed; "" is off.
     push_url: str = ""
     # AGENTS_USAGE_PUSH_TOKEN_FILE: the push's bearer token (64 hex, mode 600).
@@ -148,8 +148,8 @@ def _alert_at(text: str) -> float:
     except ValueError:
         got = None
     if got is None or not 0 < got <= 100:
-        log(f"AGENTS_USAGE_ALERT_AT={text!r} isn't a percentage; using 98")
-        return 98.0
+        log(f"AGENTS_USAGE_ALERT_AT={text!r} isn't a percentage; using 90")
+        return 90.0
     return got
 
 
@@ -182,7 +182,7 @@ def load_config(path: Path | None = None) -> Config:
         memory_max=own.get("AGENTS_MEMORY_MAX", "").strip(),
         cpu_weight=own.get("AGENTS_CPU_WEIGHT", "").strip(),
         accounts=[a.lower() for a in own.get("AGENTS_ACCOUNTS", "").replace(",", " ").split()],
-        alert_at=_alert_at(own.get("AGENTS_USAGE_ALERT_AT", "98")),
+        alert_at=_alert_at(own.get("AGENTS_USAGE_ALERT_AT", "90")),
         push_url=own.get("AGENTS_USAGE_PUSH_URL", "").strip(),
         push_token_file=Path(own.get("AGENTS_USAGE_PUSH_TOKEN_FILE", "")
                              or _home() / ".config/claude-agents/usage-push.token").expanduser(),
@@ -2402,11 +2402,24 @@ def _auth_delete(cfg: Config, name: str) -> None:
 # since Anthropic may add one at any time; each unknown name is logged once.
 # A reply with no plan window is "unknown" (3), never "ok".
 #
+# The mark a plan window must reach to be "near" is the higher of
+# AGENTS_USAGE_ALERT_AT (default 90) and the level that leaves RATE_LEAD_S
+# (3 hours) at the rate the window has been rising: the rate from the first
+# to the last reading kept for it, over at most RATE_KEEP_S (24 hours) and at
+# least RATE_MIN_SPAN_S (1 hour). A window that fell (it reset) starts again;
+# with no rate yet, or a flat one, the mark is AGENTS_USAGE_ALERT_AT. So a
+# slow window warns later than 90%, never earlier. This is the rule of
+# the operators' own copy of the supervisor, so both warn alike.
+#
 # With AGENTS_USAGE_PUSH_URL, each read's outcome is also POSTed there as
 # {"generated": <unix seconds>, "state": N}: 0 ok, 1 at AGENTS_USAGE_ALERT_AT
 # (or working on usage credits), 2 at the limit or while any agent's screen
 # shows a spend or usage limit, 3 unknown (the read failed, or had no plan
-# window). No account name and no other key. Each change of state is logged
+# window). At 1 or 2 it adds "window" (PUSH_WINDOWS: 1 the 5-hour window,
+# 2 the weekly one, 3 a screen's limit with neither at SCREEN_WINDOW_AT) and, for
+# 1 or 2, "resets" (that window's reset, unix seconds), so a 5-hour limit,
+# which passes by itself, can be told from one a seat switch is for. Numbers
+# only; no account name and no other key. Each change of state is logged
 # with every window's name, level and reset; never the token.
 # The bearer token is read from AGENTS_USAGE_PUSH_TOKEN_FILE at each push and
 # goes in the header only; a failed push is logged by its type only.
@@ -2423,6 +2436,9 @@ NO_RESET_S = 3600.0
 ACCOUNTS_FILE = "accounts.json"
 PUSH_TIMEOUT_S = 10.0
 PUSH_MIN_GAP_S = 60.0
+RATE_LEAD_S = 3 * 3600.0
+RATE_KEEP_S = 24 * 3600.0
+RATE_MIN_SPAN_S = 3600.0
 PUSH_TOKEN_RE = re.compile(r"[0-9a-f]{64}")
 # The usage reply's windows, by what they mean for the agents' work.
 PLAN_WINDOWS = {"five_hour": "its 5-hour window", "seven_day": "its weekly window (all models)"}
@@ -2467,8 +2483,18 @@ class Usage(typing.NamedTuple):
     state: int  # as pushed: 0 ok, 1 near, 2 at the limit, 3 unknown
     top: float  # the highest plan window, percent
     resets: list[float]  # the reset times of the plan windows at the mark
-    window: str  # the name of the highest plan window ("" if none)
+    window: str  # the plan window that set the state ("" if none)
     on_credits: Window | None  # the credits window, while work runs on it
+    window_resets: float | None = None  # that window's reset
+
+
+# The push's "window" (sent at state 1 or 2 only): which window set the state,
+# as a number, since the inbox takes numbers only. SPEND_WINDOW is a screen
+# showing a spend or usage limit while no plan window is even at the mark.
+PUSH_WINDOWS = {"five_hour": 1, "seven_day": 2}
+SPEND_WINDOW = 3
+# How full a plan window must be for a screen's limit to be put down to it.
+SCREEN_WINDOW_AT = 98.0
 
 
 def read_usage(opener=None) -> list[Window] | None:
@@ -2506,19 +2532,39 @@ def read_usage(opener=None) -> list[Window] | None:
     return windows
 
 
-def assess_usage(windows: list[Window] | None, alert_at: float) -> Usage:
-    """What the windows mean for the agents' work (see the comment above)."""
+def near_mark(alert_at: float, readings: list[tuple[float, float]] | None = None) -> float:
+    """The level a plan window must reach to be "near": the higher of
+    ``alert_at`` and the level that leaves RATE_LEAD_S at the rate between
+    the first and last of ``readings`` ((unix seconds, percent), oldest
+    first), when they span RATE_MIN_SPAN_S and rose (see above)."""
+    if not readings or len(readings) < 2:
+        return alert_at
+    (t0, p0), (t1, p1) = readings[0], readings[-1]
+    if t1 - t0 < RATE_MIN_SPAN_S or p1 <= p0:
+        return alert_at
+    return max(alert_at, 100.0 - (p1 - p0) / (t1 - t0) * RATE_LEAD_S)
+
+
+def assess_usage(windows: list[Window] | None, alert_at: float,
+                 marks: dict[str, float] | None = None) -> Usage:
+    """What the windows mean for the agents' work (see the comment above).
+    ``marks``: each plan window's "near" level (near_mark), by name;
+    ``alert_at`` for any not given."""
     plan = [w for w in windows or () if w.name in PLAN_WINDOWS]
     if not plan:
         return Usage(3, 0.0, [], "", None)
-    high = max(plan, key=lambda w: w.used)
-    resets = [w.resets for w in plan if w.used >= alert_at and w.resets]
+    marks = marks or {}
+    at_mark = [w for w in plan if w.used >= min(100.0, marks.get(w.name, alert_at))]
+    # The highest window at its mark sets the state (or, below every mark, the
+    # highest one); the weekly one wins a tie, since a seat switch is for it.
+    high = max(at_mark or plan, key=lambda w: (w.used, w.name == "seven_day"))
+    resets = [w.resets for w in at_mark if w.resets]
     if high.used >= 100:
         credits = next((w for w in windows if w.name == CREDITS_WINDOW), None)
         if credits and credits.can_pay:
-            return Usage(1, high.used, resets, high.name, credits)
-        return Usage(2, high.used, resets, high.name, None)
-    return Usage(1 if high.used >= alert_at else 0, high.used, resets, high.name, None)
+            return Usage(1, high.used, resets, high.name, credits, high.resets)
+        return Usage(2, high.used, resets, high.name, None, high.resets)
+    return Usage(1 if at_mark else 0, high.used, resets, high.name, None, high.resets)
 
 
 def usage_state(windows: list[Window] | None, alert_at: float) -> int:
@@ -2554,6 +2600,8 @@ class UsageWatch:
         self.last_push = float("-inf")
         self.unknown_since: float | None = None
         self.last_state: int | None = None  # the state last logged
+        # Each plan window's readings, (unix seconds, percent), oldest first.
+        self.readings: dict[str, list[tuple[float, float]]] = {}
         self.said: set[str] = set()  # alerts sent once until things change
         self.logged: set[str] = set()  # push problems logged once until fixed
         if cfg.push_url and not cfg.push_url.startswith("https://"):
@@ -2600,17 +2648,24 @@ class UsageWatch:
         self.logged.discard("push-token")
         return text
 
-    def push(self, state: int, now: float) -> None:
-        """POST the state to AGENTS_USAGE_PUSH_URL, at most once a minute."""
+    def push(self, state: int, now: float, window: int | None = None,
+             resets: float | None = None) -> None:
+        """POST the state to AGENTS_USAGE_PUSH_URL, at most once a minute;
+        at state 1 or 2 with the window that set it and that window's reset."""
         if not self.cfg.push_url or now - self.last_push < PUSH_MIN_GAP_S:
             return
         token = self._push_token()
         if token is None:
             return
         self.last_push = now
+        body = {"generated": int(now), "state": state}
+        if state in (1, 2) and window:
+            body["window"] = window
+            if resets and window != SPEND_WINDOW:
+                body["resets"] = int(resets)
         req = urllib.request.Request(
             self.cfg.push_url, method="POST",
-            data=json.dumps({"generated": int(now), "state": state}).encode(),
+            data=json.dumps(body).encode(),
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json",
                      # The inbox's tunnel refuses urllib's default agent (403).
                      "User-Agent": "claude-agents"})
@@ -2631,9 +2686,16 @@ class UsageWatch:
             return
         self.next_read = now + USAGE_EVERY_S
         windows = self.read()
-        usage = assess_usage(windows, self.cfg.alert_at)
+        usage = assess_usage(windows, self.cfg.alert_at, self._marks(windows, now))
         self._log_windows(windows, usage)
-        self.push(2 if at_limit else usage.state, now)
+        window = PUSH_WINDOWS.get(usage.window) if usage.state in (1, 2) else None
+        if at_limit and (window is None or usage.top < SCREEN_WINDOW_AT):
+            # A screen limit is put down to a plan window only when that window
+            # is all but full (the read may be minutes old); otherwise it is
+            # the seat's spend, which mails: better a spare mail than a missed
+            # seat switch.
+            window = SPEND_WINDOW
+        self.push(2 if at_limit else usage.state, now, window, usage.window_resets)
         if usage.state == 3:
             self.unknown_since = self.unknown_since or now
             if now - self.unknown_since >= UNKNOWN_ALERT_S:
@@ -2686,6 +2748,20 @@ class UsageWatch:
                       if credits and credits.used is not None else "")
                    + ". Saved accounts: " + ", ".join(listed) + ". To move every agent: "
                    "`claude-agents auth NAME`.")
+
+    def _marks(self, windows: list[Window] | None, now: float) -> dict[str, float]:
+        """Keep this read's plan-window readings and give each its "near" mark."""
+        marks = {}
+        for w in windows or ():
+            if w.name not in PLAN_WINDOWS:
+                continue
+            kept = [r for r in self.readings.get(w.name, []) if r[0] >= now - RATE_KEEP_S]
+            if kept and w.used < kept[-1][1]:
+                kept = []  # it fell: the window reset, so its rate starts again
+            kept.append((now, w.used))
+            self.readings[w.name] = kept
+            marks[w.name] = near_mark(self.cfg.alert_at, kept)
+        return marks
 
     def _log_windows(self, windows: list[Window] | None, usage: Usage) -> None:
         """Log every window when the state changes, and each unknown name once."""

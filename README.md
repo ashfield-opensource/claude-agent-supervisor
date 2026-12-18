@@ -317,7 +317,10 @@ redirect). Only the 5-hour window and the weekly window for all models
 count, since only they stop all work; a full per-model window, a full usage
 credits window while the plan has room, or a window it doesn't know is named
 in the log and no more. When one that counts reaches `AGENTS_USAGE_ALERT_AT`
-percent (default 98), it alerts once through `AGENTS_ALERT_CMD` (`usage-high`, with
+percent (default 90), or, for a window rising slowly, the
+higher level that still leaves 3 hours at its rate (from the first to the
+last read of it over the past day, once they span an hour; a window that
+fell starts again), it alerts once through `AGENTS_ALERT_CMD` (`usage-high`, with
 `$ALERT_AGENT` empty), naming the account in use, when its window resets,
 and each listed account with what it knows of it: in use, used up until a
 time (an account it saw at the mark while in use, until its window resets;
@@ -340,8 +343,15 @@ minutes, also POSTs `{"generated": <unix seconds>, "state": N}` there, with
 N 0 when every window that counts is below `AGENTS_USAGE_ALERT_AT`, 1 at or
 above it (or at 100% with usage credits still to draw on), 2 at 100% without
 any or while any agent's screen shows a spend or usage limit, and 3 when the
-read failed or had neither window. Each change of state is logged with every
-window's name, level and reset. It carries no account name and no other
+read failed or had neither window. At 1 or 2 it adds `"window"`, the window
+that set the state, as a number: 1 the 5-hour window, 2 the weekly one (it
+wins a tie), 3 a screen's spend or usage limit while neither window is at
+98% (a screen's limit is put down to a window only when that window is all
+but full). For 1 and 2 it adds `"resets"` too, that window's
+reset in unix seconds. A 5-hour limit passes by itself within hours; a weekly
+or spend limit is what a seat switch is for, and the inbox can now tell them
+apart. Each change of state is logged with every window's name, level and
+reset. Every value is a number; it carries no account name and no other
 key. It reads usage even without `AGENTS_ACCOUNTS`, which only adds the
 alert. The bearer token is 64 hex digits (32 random bytes) in
 `AGENTS_USAGE_PUSH_TOKEN_FILE` (default
