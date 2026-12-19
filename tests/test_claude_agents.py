@@ -2732,3 +2732,65 @@ def test_a_screen_limit_names_a_window_only_when_it_is_all_but_full(tmp_path: Pa
         {"state": 2, "window": 1, "resets": 1_800_000_000},
         {"state": 2, "window": 1, "resets": 1_800_000_000},
     ]
+
+
+def test_a_screen_limit_keeps_its_window_just_after_that_window_resets(
+        tmp_path: Path, monkeypatch) -> None:
+    # 2026-12-19 00:00Z: the 5-hour window reset, the first read showed it
+    # nearly empty, and the screens still showed the limit until each agent
+    # was resumed; that was pushed as the seat's spend, which mails.
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    reset = clock.now + 2 * ca.USAGE_EVERY_S
+    usage["windows"] = _w((100.0, reset), (65.0, None))
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)
+    usage["windows"] = _w((1.0, reset + 5 * 3600), (65.0, None))
+    clock.now = reset + 45
+    w.check([], at_limit=True)  # the reset passed; the screens don't know yet
+    clock.now += ca.USAGE_EVERY_S
+    w.check([])  # resumed
+    assert [{k: v for k, v in p.items() if k != "generated"} for p in _pushed(op)] == [
+        {"state": 2, "window": 1, "resets": int(reset)},
+        {"state": 2, "window": 1, "resets": int(reset)},
+        {"state": 0},
+    ]
+
+
+def test_a_screen_limit_long_after_its_window_reset_is_spend(
+        tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    reset = clock.now + 2 * ca.USAGE_EVERY_S
+    usage["windows"] = _w((100.0, reset), (65.0, None))
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)
+    usage["windows"] = _w((1.0, reset + 5 * 3600), (65.0, None))
+    clock.now = reset + ca.SCREEN_RESET_GRACE_S
+    w.check([], at_limit=True)  # still stopped well after: not that window
+    assert [p.get("window") for p in _pushed(op)] == [1, 3]
+
+
+def test_a_cleared_screen_limit_forgets_its_window(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    reset = clock.now + 3 * ca.USAGE_EVERY_S
+    usage["windows"] = _w((100.0, reset), (65.0, None))
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)
+    clock.now += ca.USAGE_EVERY_S
+    w.check([])  # the limit cleared before the reset (a seat switch)
+    usage["windows"] = _w((1.0, reset + 5 * 3600), (65.0, None))
+    clock.now = reset + 45
+    w.check([], at_limit=True)  # a new limit, now: the seat's spend
+    assert [p.get("window") for p in _pushed(op)] == [1, 1, 3]  # the second from the read itself
+
+
+def test_a_screen_limit_keeps_its_window_with_the_host_clock_a_little_behind(
+        tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    reset = clock.now + 3 * ca.USAGE_EVERY_S
+    usage["windows"] = _w((100.0, reset), (65.0, None))
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)
+    usage["windows"] = _w((1.0, reset + 5 * 3600), (65.0, None))
+    clock.now = reset - 60  # the reply has reset; this host's clock hasn't
+    w.check([], at_limit=True)
+    assert [p.get("window") for p in _pushed(op)] == [1, 1]

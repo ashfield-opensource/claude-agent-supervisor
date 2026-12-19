@@ -2495,6 +2495,14 @@ PUSH_WINDOWS = {"five_hour": 1, "seven_day": 2}
 SPEND_WINDOW = 3
 # How full a plan window must be for a screen's limit to be put down to it.
 SCREEN_WINDOW_AT = 98.0
+# How long after a plan window's reset a screen's limit is still put down to
+# that window: the screens keep the old notice until each agent is resumed,
+# while the first read after the reset already shows the window nearly empty.
+# Without it the 5-hour reset itself was pushed as the seat's spend (window 3),
+# which mails (2026-12-19 00:00Z).
+SCREEN_RESET_GRACE_S = 900.0
+# And how long before it, for a host clock a little behind the reply's.
+SCREEN_RESET_EARLY_S = 120.0
 
 
 def read_usage(opener=None) -> list[Window] | None:
@@ -2600,6 +2608,9 @@ class UsageWatch:
         self.last_push = float("-inf")
         self.unknown_since: float | None = None
         self.last_state: int | None = None  # the state last logged
+        # The plan window (as pushed) and its reset that a screen's limit was
+        # last put down to, kept for SCREEN_RESET_GRACE_S past that reset.
+        self.screen_window: tuple[int, float] | None = None
         # Each plan window's readings, (unix seconds, percent), oldest first.
         self.readings: dict[str, list[tuple[float, float]]] = {}
         self.said: set[str] = set()  # alerts sent once until things change
@@ -2689,13 +2700,23 @@ class UsageWatch:
         usage = assess_usage(windows, self.cfg.alert_at, self._marks(windows, now))
         self._log_windows(windows, usage)
         window = PUSH_WINDOWS.get(usage.window) if usage.state in (1, 2) else None
-        if at_limit and (window is None or usage.top < SCREEN_WINDOW_AT):
+        resets = usage.window_resets
+        held = self.screen_window
+        if not at_limit:
+            self.screen_window = None
+        elif window is not None and usage.top >= SCREEN_WINDOW_AT:
+            self.screen_window = (window, resets) if resets else None
+        elif held and held[1] - SCREEN_RESET_EARLY_S <= now < held[1] + SCREEN_RESET_GRACE_S:
+            # The window the screens' limit was put down to has just reset:
+            # the screens still show its notice until each agent is resumed.
+            window, resets = held
+        else:
             # A screen limit is put down to a plan window only when that window
             # is all but full (the read may be minutes old); otherwise it is
             # the seat's spend, which mails: better a spare mail than a missed
             # seat switch.
             window = SPEND_WINDOW
-        self.push(2 if at_limit else usage.state, now, window, usage.window_resets)
+        self.push(2 if at_limit else usage.state, now, window, resets)
         if usage.state == 3:
             self.unknown_since = self.unknown_since or now
             if now - self.unknown_since >= UNKNOWN_ALERT_S:
