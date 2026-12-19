@@ -2609,7 +2609,9 @@ def test_an_agent_at_a_limit_pushes_state_2(tmp_path: Path, monkeypatch) -> None
     w.check([], at_limit=True)
     usage["windows"] = None
     clock.now += ca.USAGE_EVERY_S
-    w.check([], at_limit=True)
+    for _ in range(ca.SCREEN_READ_TRIES):
+        w.check([], at_limit=True)
+        clock.now += ca.SCREEN_RETRY_S
     clock.now += ca.USAGE_EVERY_S
     w.check([])
     assert [p["state"] for p in _pushed(op)] == [2, 2, 3]
@@ -2650,7 +2652,9 @@ def test_a_screen_limit_names_the_near_window_or_spend(tmp_path: Path, monkeypat
     w.check([], at_limit=True)  # no window near: the seat's spend
     usage["windows"] = None
     clock.now += ca.USAGE_EVERY_S
-    w.check([], at_limit=True)  # an unreadable usage and a screen limit: spend too
+    for _ in range(ca.SCREEN_READ_TRIES):  # an unreadable usage and a screen limit,
+        w.check([], at_limit=True)         # read after read: spend too
+        clock.now += ca.SCREEN_RETRY_S
     assert [{k: v for k, v in p.items() if k != "generated"} for p in _pushed(op)] == [
         {"state": 2, "window": 1, "resets": 1_800_000_000},
         {"state": 2, "window": 3},
@@ -2767,6 +2771,68 @@ def test_a_screen_limit_long_after_its_window_reset_is_spend(
     clock.now = reset + ca.SCREEN_RESET_GRACE_S
     w.check([], at_limit=True)  # still stopped well after: not that window
     assert [p.get("window") for p in _pushed(op)] == [1, 3]
+
+
+def test_a_failed_read_keeps_a_screen_limit_on_the_window_seen_full(
+        tmp_path: Path, monkeypatch) -> None:
+    # 2026-12-19 04:48Z: the 5-hour window read 100% with the screens at its
+    # limit, the next read failed, and that was pushed as the seat's spend.
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    reset = clock.now + 3 * ca.USAGE_EVERY_S
+    usage["windows"] = _w((100.0, reset), (83.0, None))
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)
+    usage["windows"] = None
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)  # failed, a reset still ahead: the same window
+    assert [{k: v for k, v in p.items() if k != "generated"} for p in _pushed(op)] == [
+        {"state": 2, "window": 1, "resets": int(reset)},
+        {"state": 2, "window": 1, "resets": int(reset)},
+    ]
+
+
+def test_a_failed_read_at_a_new_screen_limit_reads_again_before_saying_spend(
+        tmp_path: Path, monkeypatch) -> None:
+    # 2026-12-19 04:38Z: the screens had just stopped and the read failed;
+    # that was pushed as the seat's spend, which mails. The next good read
+    # showed the 5-hour window at 100%.
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    reset = clock.now + 4 * ca.USAGE_EVERY_S
+    usage["windows"] = _w((95.0, reset), (83.0, None))
+    clock.now += ca.USAGE_EVERY_S
+    w.check([])
+    usage["windows"] = None
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)  # failed: nothing pushed, read again soon
+    clock.now += ca.SCREEN_RETRY_S - 1
+    w.check([], at_limit=True)  # not yet due
+    clock.now += 1
+    usage["windows"] = _w((100.0, reset), (83.0, None))
+    w.check([], at_limit=True)
+    assert [{k: v for k, v in p.items() if k != "generated"} for p in _pushed(op)] == [
+        {"state": 1, "window": 1, "resets": int(reset)},
+        {"state": 2, "window": 1, "resets": int(reset)},
+    ]
+
+
+def test_failed_reads_at_a_screen_limit_say_spend_on_the_last_try(
+        tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    usage["windows"] = None
+    clock.now += ca.USAGE_EVERY_S
+    for _ in range(ca.SCREEN_READ_TRIES - 1):
+        w.check([], at_limit=True)
+        clock.now += ca.SCREEN_RETRY_S
+    assert _pushed(op) == []
+    w.check([], at_limit=True)
+    assert [p.get("window") for p in _pushed(op)] == [3]
+    usage["windows"] = _w((10.0, None), (20.0, None))
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)  # a good read: the count starts again
+    usage["windows"] = None
+    clock.now += ca.USAGE_EVERY_S
+    w.check([], at_limit=True)
+    assert [p.get("window") for p in _pushed(op)] == [3, 3]
 
 
 def test_a_cleared_screen_limit_forgets_its_window(tmp_path: Path, monkeypatch) -> None:

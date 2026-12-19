@@ -2503,6 +2503,13 @@ SCREEN_WINDOW_AT = 98.0
 SCREEN_RESET_GRACE_S = 900.0
 # And how long before it, for a host clock a little behind the reply's.
 SCREEN_RESET_EARLY_S = 120.0
+# A read that fails while the screens show a limit says nothing about which
+# limit it is, and the usage reply fails most often right at a limit
+# (2026-12-19 04:38Z, after which the next read showed the 5-hour window at
+# 100%). So it is read again after SCREEN_RETRY_S, and only SCREEN_READ_TRIES
+# failures in a row put the limit down to the seat's spend.
+SCREEN_RETRY_S = 60.0
+SCREEN_READ_TRIES = 3
 
 
 def read_usage(opener=None) -> list[Window] | None:
@@ -2611,6 +2618,7 @@ class UsageWatch:
         # The plan window (as pushed) and its reset that a screen's limit was
         # last put down to, kept for SCREEN_RESET_GRACE_S past that reset.
         self.screen_window: tuple[int, float] | None = None
+        self.failed_at_limit = 0  # failed reads in a row with the screens at a limit
         # Each plan window's readings, (unix seconds, percent), oldest first.
         self.readings: dict[str, list[tuple[float, float]]] = {}
         self.said: set[str] = set()  # alerts sent once until things change
@@ -2702,20 +2710,33 @@ class UsageWatch:
         window = PUSH_WINDOWS.get(usage.window) if usage.state in (1, 2) else None
         resets = usage.window_resets
         held = self.screen_window
+        # A read that fails leaves the screens' limit on the window it was put
+        # down to, until that window's reset and grace are over.
+        holding = held is not None and now < held[1] + SCREEN_RESET_GRACE_S
+        if usage.state == 3 and at_limit and not holding:
+            self.failed_at_limit += 1
+            if self.failed_at_limit < SCREEN_READ_TRIES:
+                self.unknown_since = self.unknown_since or now
+                self.next_read = now + SCREEN_RETRY_S
+                return
+        else:
+            self.failed_at_limit = 0
         if not at_limit:
             self.screen_window = None
         elif window is not None and usage.top >= SCREEN_WINDOW_AT:
             self.screen_window = (window, resets) if resets else None
-        elif held and held[1] - SCREEN_RESET_EARLY_S <= now < held[1] + SCREEN_RESET_GRACE_S:
-            # The window the screens' limit was put down to has just reset:
-            # the screens still show its notice until each agent is resumed.
+        elif holding and (usage.state == 3 or held[1] - SCREEN_RESET_EARLY_S <= now):
+            # The read failed, or the window has just reset: the screens still
+            # show its notice until each agent is resumed.
             window, resets = held
         else:
             # A screen limit is put down to a plan window only when that window
             # is all but full (the read may be minutes old); otherwise it is
             # the seat's spend, which mails: better a spare mail than a missed
-            # seat switch.
+            # seat switch. Not the window held, either: a good read put it
+            # under the mark, or the reads have failed past its reset.
             window = SPEND_WINDOW
+            self.screen_window = None
         self.push(2 if at_limit else usage.state, now, window, resets)
         if usage.state == 3:
             self.unknown_since = self.unknown_since or now
