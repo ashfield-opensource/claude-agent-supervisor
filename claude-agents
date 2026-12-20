@@ -2440,11 +2440,11 @@ NO_RESET_S = 3600.0
 # usage limit, it lapses, and the usage reply then refuses (401) until an
 # agent works again. No agent can have used the account since, so its usage is
 # as last read, but for any window whose reset has passed, which is empty.
-# That holds for an hour after the last good read, or until SCREEN_RESET_GRACE_S
-# past the reset that read gave (the last full window's, if any is full, else
-# the first), since agents wait out a limit idle, whichever is later; but
-# never past EXPIRED_HOLD_MAX_S: another machine on the same account would
-# make it wrong, so it isn't held for ever.
+# That holds for an hour after the last good read. Another machine or seat on
+# the same account could spend it meanwhile, so it isn't held for longer,
+# unless the read was at a limit: agents wait one out idle, and the account
+# can't rise past full, so then it holds until SCREEN_RESET_GRACE_S past the
+# last full window's reset, but never past EXPIRED_HOLD_MAX_S.
 EXPIRED_HOLD_S = 3600.0
 EXPIRED_HOLD_MAX_S = 6 * 3600.0
 ACCOUNTS_FILE = "accounts.json"
@@ -2854,12 +2854,10 @@ class UsageWatch:
         until = read_at + EXPIRED_HOLD_S
         later = [w for w in windows
                  if w.name in PLAN_WINDOWS and w.resets is not None and w.resets > read_at]
-        # With windows full, the agents are free only once the last of them
-        # resets; otherwise the first reset changes what the read said.
+        # With windows full, the agents are free only once the last of them resets.
         full = [w.resets for w in later if w.used >= 100]
-        resets = max(full) if full else min((w.resets for w in later), default=None)
-        if resets is not None:
-            until = max(until, resets + SCREEN_RESET_GRACE_S)
+        if full:
+            until = max(until, max(full) + SCREEN_RESET_GRACE_S)
         if now > min(until, read_at + EXPIRED_HOLD_MAX_S):
             return None
         return [w._replace(used=0.0, resets=None)

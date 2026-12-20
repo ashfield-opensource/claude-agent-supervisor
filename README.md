@@ -337,10 +337,11 @@ with is renewed only by Claude Code, at an agent's next request, so with
 every agent idle (at a usage limit, say) it lapses after some hours. The
 supervisor then doesn't send it: no agent can have used the account since,
 so the usage is taken as its last good read, with each window whose reset
-has passed counted empty, and logged as such: for an hour after that read,
-or until 15 minutes past the reset it gave (the last full window's, if any
-is full, else the first) if later, but never more than six hours. After
-that it is unknown. Since alerts carry the names, a name that looks
+has passed counted empty, and logged as such: for an hour after that read
+(another machine on the account could spend it meanwhile), or, if the read
+was at a limit, until 15 minutes past the last full window's reset, but
+never more than six hours. After that it is unknown. Since alerts carry
+the names, a name that looks
 like a login email turns the alerts off at start, with a log line that
 doesn't print it: save the accounts under plain names (`claude-agents auth
 work-1`). Unset: no reads.

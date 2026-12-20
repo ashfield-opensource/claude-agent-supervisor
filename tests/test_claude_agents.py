@@ -1947,6 +1947,19 @@ def test_a_lapsed_token_with_both_windows_full_holds_to_the_last_reset(rot) -> N
     assert r.last_state == 2
 
 
+def test_a_lapsed_token_below_a_limit_is_held_an_hour_only(rot) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = _w((30.0, clock.now + 4 * 3600), (40.0, clock.now + 86400))
+    _tick(r, clock)
+    read_at = clock.now
+    usage["windows"] = ca.TOKEN_EXPIRED
+    while clock.now + ca.USAGE_EVERY_S <= read_at + ca.EXPIRED_HOLD_S:
+        _tick(r, clock)
+    assert r.last_state == 0
+    _tick(r, clock)
+    assert r.last_state == 3  # another machine could have spent it since
+
+
 def test_a_lapsed_token_is_never_held_past_the_cap(rot) -> None:
     r, alerts, clock, usage = rot()
     usage["windows"] = _w((100.0, clock.now + 24 * 3600), (40.0, None))
