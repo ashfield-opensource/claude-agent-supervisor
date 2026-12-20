@@ -65,6 +65,7 @@ import subprocess
 import sys
 import time
 import typing
+import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
@@ -2433,6 +2434,19 @@ USAGE_EVERY_S = 300.0
 UNKNOWN_ALERT_S = USAGE_EVERY_S
 # How long an account counts as used up when the read gave no reset time.
 NO_RESET_S = 3600.0
+# The access token in the live login lasts hours and is renewed by Claude Code
+# when it next makes a request, never by the supervisor (renewing rotates the
+# refresh token under the running sessions). With every agent idle, as at a
+# usage limit, it lapses, and the usage reply then refuses (401) until an
+# agent works again. No agent can have used the account since, so its usage is
+# as last read, but for any window whose reset has passed, which is empty.
+# That holds for an hour after the last good read, or until SCREEN_RESET_GRACE_S
+# past the reset that read gave (the last full window's, if any is full, else
+# the first), since agents wait out a limit idle, whichever is later; but
+# never past EXPIRED_HOLD_MAX_S: another machine on the same account would
+# make it wrong, so it isn't held for ever.
+EXPIRED_HOLD_S = 3600.0
+EXPIRED_HOLD_MAX_S = 6 * 3600.0
 ACCOUNTS_FILE = "accounts.json"
 PUSH_TIMEOUT_S = 10.0
 PUSH_MIN_GAP_S = 60.0
@@ -2512,19 +2526,37 @@ SCREEN_RETRY_S = 60.0
 SCREEN_READ_TRIES = 3
 
 
-def read_usage(opener=None) -> list[Window] | None:
-    """Every window of the live account's usage reply, or None when it can't
-    be read (logged by type only)."""
+class _TokenExpired:
+    def __repr__(self) -> str:
+        return "TOKEN_EXPIRED"
+
+
+TOKEN_EXPIRED = _TokenExpired()
+
+
+def read_usage(opener=None) -> list[Window] | None | _TokenExpired:
+    """Every window of the live account's usage reply; TOKEN_EXPIRED when the
+    access token has lapsed (see EXPIRED_HOLD_S), or None when it can't be
+    read (logged by HTTP status or type only)."""
     oauth = read_json(_live_files()[1]).get("claudeAiOauth")
     token = oauth.get("accessToken") if isinstance(oauth, dict) else None
     if not isinstance(token, str) or not token:
         log("usage: no access token in the live account")
         return None
+    expires = oauth.get("expiresAt")  # milliseconds
+    if (isinstance(expires, (int, float)) and not isinstance(expires, bool)
+            and expires / 1000 <= time.time()):
+        log(f"usage: the access token expired at {_clock_text(expires / 1000)}; "
+            "Claude Code renews it at an agent's next request")
+        return TOKEN_EXPIRED
     req = urllib.request.Request(USAGE_URL, headers={
         "Authorization": f"Bearer {token}", "anthropic-beta": USAGE_BETA})
     try:
         with (opener or _usage_opener()).open(req, timeout=20) as r:
             body = json.loads(r.read())
+    except urllib.error.HTTPError as exc:  # its status only, never its text
+        log(f"usage: read failed (HTTP {int(exc.code)})")
+        return None
     except Exception as exc:  # noqa: BLE001 - its type only, never its text
         log(f"usage: read failed ({type(exc).__name__})")
         return None
@@ -2615,6 +2647,7 @@ class UsageWatch:
         self.last_push = float("-inf")
         self.unknown_since: float | None = None
         self.last_state: int | None = None  # the state last logged
+        self.last_read: tuple[float, list[Window]] | None = None  # the last good read
         # The plan window (as pushed) and its reset that a screen's limit was
         # last put down to, kept for SCREEN_RESET_GRACE_S past that reset.
         self.screen_window: tuple[int, float] | None = None
@@ -2704,9 +2737,13 @@ class UsageWatch:
         if now < self.next_read:
             return
         self.next_read = now + USAGE_EVERY_S
-        windows = self.read()
+        got = self.read()
+        expired = got is TOKEN_EXPIRED
+        windows = self._since_expiry(now) if expired else got
+        if windows is not None and not expired:
+            self.last_read = (now, windows)
         usage = assess_usage(windows, self.cfg.alert_at, self._marks(windows, now))
-        self._log_windows(windows, usage)
+        self._log_windows(windows, usage, expired)
         window = PUSH_WINDOWS.get(usage.window) if usage.state in (1, 2) else None
         resets = usage.window_resets
         held = self.screen_window
@@ -2744,7 +2781,9 @@ class UsageWatch:
                 self._once("usage-unknown", "usage-unknown",
                            f"{self.cfg.host}: the Claude account's usage has been unknown "
                            f"for {_minutes(now - self.unknown_since)}; "
-                           + ("its login may be gone" if windows is None else
+                           + ("its access token has expired and no agent has renewed it"
+                              if expired else
+                              "its login may be gone" if windows is None else
                               "the reply has no window the supervisor counts"))
             return
         self.unknown_since = None
@@ -2805,7 +2844,30 @@ class UsageWatch:
             marks[w.name] = near_mark(self.cfg.alert_at, kept)
         return marks
 
-    def _log_windows(self, windows: list[Window] | None, usage: Usage) -> None:
+    def _since_expiry(self, now: float) -> list[Window] | None:
+        """The usage while the access token has lapsed (see EXPIRED_HOLD_S):
+        the last good read's, with each window whose reset has passed empty;
+        None when there is no good read that recent."""
+        if self.last_read is None:
+            return None
+        read_at, windows = self.last_read
+        until = read_at + EXPIRED_HOLD_S
+        later = [w for w in windows
+                 if w.name in PLAN_WINDOWS and w.resets is not None and w.resets > read_at]
+        # With windows full, the agents are free only once the last of them
+        # resets; otherwise the first reset changes what the read said.
+        full = [w.resets for w in later if w.used >= 100]
+        resets = max(full) if full else min((w.resets for w in later), default=None)
+        if resets is not None:
+            until = max(until, resets + SCREEN_RESET_GRACE_S)
+        if now > min(until, read_at + EXPIRED_HOLD_MAX_S):
+            return None
+        return [w._replace(used=0.0, resets=None)
+                if w.name != CREDITS_WINDOW and w.resets is not None and w.resets <= now
+                else w for w in windows]
+
+    def _log_windows(self, windows: list[Window] | None, usage: Usage,
+                     expired: bool = False) -> None:
         """Log every window when the state changes, and each unknown name once."""
         for w in windows or ():
             if (w.name not in PLAN_WINDOWS and w.name != CREDITS_WINDOW
@@ -2819,6 +2881,9 @@ class UsageWatch:
             log(f"usage: state {usage.state} (the read failed)")
         elif usage.state == 3:
             log(f"usage: state 3, no plan window in the reply: {describe_usage(windows)}")
+        elif expired:
+            log(f"usage: state {usage.state}, as last read with the resets since "
+                f"(the access token has expired): {describe_usage(windows)}")
         else:
             log(f"usage: state {usage.state}: {describe_usage(windows)}")
 

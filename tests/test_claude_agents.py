@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
 import uuid
 from pathlib import Path
 
@@ -1859,6 +1860,121 @@ def test_a_failed_read_logs_its_type_only(auth_home: Path, capsys) -> None:
     assert ca.read_usage(_Opener({"nothing": 1})) is None
 
 
+def _token_expires_at(seconds: float) -> None:
+    conf_p, cred_p = ca._live_files()
+    cred = ca.read_json(cred_p)
+    cred["claudeAiOauth"]["expiresAt"] = int(seconds * 1000)
+    cred_p.write_text(json.dumps(cred))
+
+
+def test_a_failed_read_logs_its_http_status_only(auth_home: Path, capsys) -> None:
+    import email.message
+    _login(auth_home, "uuid-a", "tok-a")
+    _with_access_token("secret-access")
+    exc = urllib.error.HTTPError(ca.USAGE_URL, 401, "secret-access reason",
+                                 email.message.Message(), None)
+    assert ca.read_usage(_Opener(exc=exc)) is None
+    out = capsys.readouterr().out
+    assert "read failed (HTTP 401)" in out and "secret" not in out and "reason" not in out
+
+
+def test_a_lapsed_access_token_is_not_sent(auth_home: Path, capsys) -> None:
+    _login(auth_home, "uuid-a", "tok-a")
+    _with_access_token("secret-access")
+    _token_expires_at(time.time() - 60)
+    op = _Opener({"five_hour": {"utilization": 1.0, "resets_at": None}})
+    assert ca.read_usage(op) is ca.TOKEN_EXPIRED
+    assert op.requests == []
+    out = capsys.readouterr().out
+    assert "access token expired" in out and "secret" not in out
+    _token_expires_at(time.time() + 3600)
+    assert ca.read_usage(op) == [ca.Window("five_hour", 1.0, None)]
+
+
+def test_a_lapsed_token_keeps_the_last_read_less_the_resets_since(rot) -> None:
+    r, alerts, clock, usage = rot()
+    reset = clock.now + 3 * ca.USAGE_EVERY_S
+    usage["windows"] = _w((100.0, reset), (40.0, clock.now + 86400))
+    _tick(r, clock)
+    assert r.last_state == 2
+    usage["windows"] = ca.TOKEN_EXPIRED
+    _tick(r, clock)  # before the reset: still at the limit, not unknown
+    assert r.last_state == 2
+    for _ in range(4):  # past the five-hour reset: that window is empty
+        _tick(r, clock)
+    assert r.last_state == 0
+    assert [e for e, _ in alerts.sent if e == "usage-unknown"] == []
+
+
+def test_a_lapsed_token_is_held_to_the_reset_at_a_limit(rot) -> None:
+    r, alerts, clock, usage = rot()
+    reset = clock.now + 4 * 3600  # the read comes one tick later
+    usage["windows"] = _w((100.0, reset), (40.0, clock.now + 86400))
+    _tick(r, clock)
+    usage["windows"] = ca.TOKEN_EXPIRED
+    while clock.now + ca.USAGE_EVERY_S < reset:
+        _tick(r, clock)
+    assert r.last_state == 2  # well past the hour: still at the limit
+    _tick(r, clock)
+    assert r.last_state == 0  # reset: the five-hour window is empty
+    while clock.now + ca.USAGE_EVERY_S <= reset + ca.SCREEN_RESET_GRACE_S:
+        _tick(r, clock)
+    assert r.last_state == 0
+    _tick(r, clock)
+    assert r.last_state == 3
+    assert [e for e, _ in alerts.sent if e == "usage-unknown"] == []  # one unknown read so far
+
+
+def test_a_lapsed_token_at_the_weekly_limit_is_held_to_that_reset(rot) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = _w((30.0, clock.now + 1500), (100.0, clock.now + 3 * 3600))
+    _tick(r, clock)
+    read_at = clock.now
+    usage["windows"] = ca.TOKEN_EXPIRED
+    while clock.now + ca.USAGE_EVERY_S <= read_at + 2 * 3600:
+        _tick(r, clock)
+    assert r.last_state == 2  # the five-hour reset doesn't end the hold
+
+
+def test_a_lapsed_token_with_both_windows_full_holds_to_the_last_reset(rot) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = _w((100.0, clock.now + 1500), (100.0, clock.now + 3 * 3600))
+    _tick(r, clock)
+    read_at = clock.now
+    usage["windows"] = ca.TOKEN_EXPIRED
+    while clock.now + ca.USAGE_EVERY_S <= read_at + 2 * 3600:
+        _tick(r, clock)
+    assert r.last_state == 2
+
+
+def test_a_lapsed_token_is_never_held_past_the_cap(rot) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = _w((100.0, clock.now + 24 * 3600), (40.0, None))
+    _tick(r, clock)
+    read_at = clock.now
+    usage["windows"] = ca.TOKEN_EXPIRED
+    while clock.now + ca.USAGE_EVERY_S <= read_at + ca.EXPIRED_HOLD_MAX_S:
+        _tick(r, clock)
+    assert r.last_state == 2
+    _tick(r, clock)
+    assert r.last_state == 3
+
+
+def test_a_lapsed_token_is_unknown_once_the_last_read_is_old(rot) -> None:
+    r, alerts, clock, usage = rot()
+    _tick(r, clock)
+    usage["windows"] = ca.TOKEN_EXPIRED
+    for _ in range(int(ca.EXPIRED_HOLD_S // ca.USAGE_EVERY_S)):
+        _tick(r, clock)
+    assert r.last_state == 0 and alerts.sent == []
+    _tick(r, clock)
+    _tick(r, clock)
+    assert r.last_state == 3
+    assert alerts.sent == [("usage-unknown", "host1: the Claude account's usage has been "
+                            "unknown for 5 min; its access token has expired and no agent "
+                            "has renewed it")]
+
+
 def test_the_opener_follows_no_redirect_and_no_proxy(monkeypatch) -> None:
     monkeypatch.setenv("https_proxy", "http://proxy.invalid:1")
     op = ca._usage_opener()
@@ -2744,7 +2860,7 @@ def test_a_screen_limit_keeps_its_window_just_after_that_window_resets(
     # nearly empty, and the screens still showed the limit until each agent
     # was resumed; that was pushed as the seat's spend, which mails.
     w, op, clock, usage = _pusher(tmp_path, monkeypatch)
-    reset = clock.now + 2 * ca.USAGE_EVERY_S
+    reset = clock.now + 3 * ca.USAGE_EVERY_S
     usage["windows"] = _w((100.0, reset), (65.0, None))
     clock.now += ca.USAGE_EVERY_S
     w.check([], at_limit=True)
@@ -2763,7 +2879,7 @@ def test_a_screen_limit_keeps_its_window_just_after_that_window_resets(
 def test_a_screen_limit_long_after_its_window_reset_is_spend(
         tmp_path: Path, monkeypatch) -> None:
     w, op, clock, usage = _pusher(tmp_path, monkeypatch)
-    reset = clock.now + 2 * ca.USAGE_EVERY_S
+    reset = clock.now + 3 * ca.USAGE_EVERY_S
     usage["windows"] = _w((100.0, reset), (65.0, None))
     clock.now += ca.USAGE_EVERY_S
     w.check([], at_limit=True)

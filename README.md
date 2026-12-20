@@ -332,7 +332,15 @@ comes next matters, so that is the owner's choice for now. It alerts again
 only once the usage has dropped below the mark, or for another account. It
 says `usage-unknown` once at the second failed read in a row (with
 `AGENTS_USAGE_PUSH_URL` too, without `AGENTS_ACCOUNTS`); a failed read
-is logged by its type only. Since alerts carry the names, a name that looks
+is logged by its HTTP status, or its type, only. The access token it reads
+with is renewed only by Claude Code, at an agent's next request, so with
+every agent idle (at a usage limit, say) it lapses after some hours. The
+supervisor then doesn't send it: no agent can have used the account since,
+so the usage is taken as its last good read, with each window whose reset
+has passed counted empty, and logged as such: for an hour after that read,
+or until 15 minutes past the reset it gave (the last full window's, if any
+is full, else the first) if later, but never more than six hours. After
+that it is unknown. Since alerts carry the names, a name that looks
 like a login email turns the alerts off at start, with a log line that
 doesn't print it: save the accounts under plain names (`claude-agents auth
 work-1`). Unset: no reads.
@@ -343,7 +351,8 @@ minutes, also POSTs `{"generated": <unix seconds>, "state": N}` there, with
 N 0 when every window that counts is below `AGENTS_USAGE_ALERT_AT`, 1 at or
 above it (or at 100% with usage credits still to draw on), 2 at 100% without
 any or while any agent's screen shows a spend or usage limit, and 3 when the
-read failed or had neither window. At 1 or 2 it adds `"window"`, the window
+read failed or had neither window (a lapsed token isn't a failed read for a
+while; see above). At 1 or 2 it adds `"window"`, the window
 that set the state, as a number: 1 the 5-hour window, 2 the weekly one (it
 wins a tie), 3 a screen's spend or usage limit while neither window is at
 98% (a screen's limit is put down to a window only when that window is all
