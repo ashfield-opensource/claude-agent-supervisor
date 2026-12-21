@@ -82,6 +82,8 @@ RC_LOST = "Remote Control disconnected"
 RC_ACTIVE = "/remote-control is active"
 RC_RETRY_S = 120  # between two /remote-control typed into one session, if one didn't take
 NOT_ANSWERING_S = 900  # a message queued this long and unread: say so
+QUIET_BUSY_S = 7200  # mid-turn this long...
+QUIET_SILENT_S = 1800  # ...with nothing written to its transcript this long: say so
 RC_CONFIRM_S = 15  # Remote Control must read as down on two checks this far apart
 RC_START_S = 180  # a process this old with no Remote Control record of its own never started it
 
@@ -902,6 +904,21 @@ def send_alert(cfg: Config, agent: Agent | None, event: str, text: str) -> bool:
     return True
 
 
+def last_write(real: Path, session: str) -> float | None:
+    """When the session last wrote to its transcript or to one of its
+    subagents' (epoch seconds), or None. A working turn writes there at every
+    reply and tool result; a turn that hangs (a tool call that never
+    returns, a lost API stream) writes nothing."""
+    base = project_dir(real)
+    times = []
+    for path in [base / f"{session}.jsonl", *(base / session / "subagents").glob("*.jsonl")]:
+        try:
+            times.append(path.stat().st_mtime)
+        except OSError:
+            pass
+    return max(times, default=None)
+
+
 # --- the supervisor -----------------------------------------------------------------
 
 
@@ -918,6 +935,8 @@ class Supervisor:
         self.rc_typed: dict[str, float] = {}
         self.rc_seen: dict[str, float] = {}  # first check that read Remote Control as down
         self.not_answering: set[str] = set()  # agents alerted as not answering
+        self.busy_since: dict[str, float] = {}  # agents mid-turn: since when (epoch seconds)
+        self.quiet: set[str] = set()  # agents alerted as quiet
         self.account_held: set[str] = set()  # agents held for a moved account
         self.rc_up: dict[str, int] = {}  # startedAt of a process seen with Remote Control up
         self.limits: dict[str, str] = {}  # agents whose screen shows a notice: its kind
@@ -946,6 +965,8 @@ class Supervisor:
         self._report_forks(list(agents.values()))
         for sid in [s for s in self.limits if s not in agents]:
             self.limits.pop(sid)
+        for sid in [s for s in self.busy_since if s not in agents]:
+            self.busy_since.pop(sid)
         self.usage_watch.check(list(agents.values()),
                                at_limit=any(k != SIGN_IN for k in self.limits.values()))
         for sid, agent in agents.items():
@@ -954,8 +975,10 @@ class Supervisor:
             self._limit(agent, limit_kind(screen(sid)) if up else None)
             if self.cfg.alert_cmd:
                 live = p is not None and not p.dead and not agent.meta.get("stopped")
+                info = live_session(p.pid) if live else {}
                 self._watch(agent, waiting_prompt(screen(sid)) if live else None, now)
-                self._unanswered(agent, live and live_session(p.pid).get("status") == "idle")
+                self._unanswered(agent, live and info.get("status") == "idle")
+                self._quiet(agent, info.get("status") == "busy", info.get("statusUpdatedAt"))
             if agent.meta.get("stopped"):
                 if p:
                     log(f"{agent.name}: stopped by request")
@@ -1052,6 +1075,42 @@ class Supervisor:
         elif not stale and agent.sid in self.not_answering:
             self.not_answering.discard(agent.sid)
             send_alert(self.cfg, agent, "answering", f"{agent.name} on {self.cfg.host} reads again")
+
+    def _quiet(self, agent: Agent, busy: bool, changed: object = None) -> None:
+        """Alert once when an agent has been busy for QUIET_BUSY_S with
+        nothing written to its transcript for QUIET_SILENT_S, and once more
+        when that ends. A hung turn shows no prompt and queues nothing it
+        can't read later, so neither `waiting` nor `not-answering` sees it; a
+        long build or test run is busy and quiet too, which is why the wait
+        is long. Busy is timed from the session file's statusUpdatedAt (ms,
+        ``changed``) when the supervisor first sees it busy; that changes only
+        with the status, so turns run back to back from a queue count as one,
+        and busy time alone says nothing: only the silence does."""
+        now = time.time()
+        if not busy:
+            self.busy_since.pop(agent.sid, None)
+        elif agent.sid not in self.busy_since:
+            at = changed / 1000 if isinstance(changed, (int, float)) else now
+            self.busy_since[agent.sid] = at if 0 < at <= now else now
+        since = self.busy_since.get(agent.sid)
+        why = None
+        if since is not None and now - since >= QUIET_BUSY_S:
+            wrote = last_write(agent.real, agent.sid)
+            silent = now - wrote if wrote is not None else None
+            if silent is None or silent >= QUIET_SILENT_S:
+                why = (f"has been busy for {_minutes(now - since)}, writing nothing "
+                       + (f"for {_minutes(silent)}" if silent is not None else "to its transcript"))
+        if why and agent.sid not in self.quiet:
+            if send_alert(self.cfg, agent, "quiet",
+                          f"{agent.name} on {self.cfg.host} {why}; it may be hung "
+                          f"(claude-agents attach {agent.name})"):
+                self.quiet.add(agent.sid)
+                log(f"{agent.name}: quiet; alert sent")
+        elif not why and agent.sid in self.quiet:
+            self.quiet.discard(agent.sid)
+            send_alert(self.cfg, agent, "active",
+                       f"{agent.name} on {self.cfg.host} "
+                       + ("is writing again" if busy else "is no longer busy"))
 
     def _limit(self, agent: Agent, kind: str | None) -> None:
         """Track an agent at a spend or usage limit (the usage push reports

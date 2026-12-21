@@ -192,6 +192,16 @@ idle agent's transcript has ended in a queued, unread message for 15 minutes,
 the same command runs once (`$ALERT_EVENT` `not-answering`), and once more
 (`answering`) when it reads again.
 
+**Quiet.** A turn that hangs (a tool call that never returns, a lost API
+stream) shows no prompt and leaves nothing unread, so neither check above
+sees it. When an agent has been busy for 2 hours and nothing has been
+written to its transcript, or to any of its subagents', for 30 minutes, the
+same command runs once (`$ALERT_EVENT` `quiet`), and once more (`active`)
+when it writes again or is no longer busy (its turn ended, or it stopped). A
+long build or test run is busy and quiet too, which is why the wait is long.
+Busy time alone is no alert: turns run back to back from a queue read as one
+long busy spell.
+
 **Spend and usage limits.** Claude Code says so where a reply would be when
 the organisation's spend limit or a usage window stops it. The supervisor
 reads the last 30 lines above each running agent's prompt for that notice

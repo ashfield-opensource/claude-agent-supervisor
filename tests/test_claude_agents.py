@@ -386,6 +386,75 @@ def test_one_alert_when_an_idle_agent_stops_reading(home: Path, monkeypatch) -> 
     assert [e for e, *_ in alerts.sent] == ["not-answering", "answering"]
 
 
+def test_last_write_is_the_newest_of_the_transcript_and_its_subagents(home: Path) -> None:
+    a = _agent(home, "reviewer")
+    base = ca.project_dir(a.real)
+    (base / f"{a.sid}.jsonl").unlink()
+    assert ca.last_write(a.real, a.sid) is None
+    (base / f"{a.sid}.jsonl").write_text("{}\n")
+    os.utime(base / f"{a.sid}.jsonl", (1000, 1000))
+    assert ca.last_write(a.real, a.sid) == 1000
+    sub = base / a.sid / "subagents"
+    sub.mkdir(parents=True)
+    (sub / "agent-1.jsonl").write_text("{}\n")
+    os.utime(sub / "agent-1.jsonl", (5000, 5000))
+    assert ca.last_write(a.real, a.sid) == 5000
+
+
+def test_one_alert_when_a_busy_agent_goes_quiet(home: Path, monkeypatch) -> None:
+    sup, agent, alerts = _watcher(home, monkeypatch)
+    now = time.time()
+    wrote = [now]
+    monkeypatch.setattr(ca, "last_write", lambda real, sid: wrote[0])
+    started = (now - ca.QUIET_BUSY_S - 60) * 1000
+    sup._quiet(agent, True, started)
+    assert alerts.sent == []  # busy past the wait, but still writing
+    wrote[0] = now - ca.QUIET_SILENT_S - 60
+    sup._quiet(agent, True, now * 1000)  # a later statusUpdatedAt moves nothing
+    sup._quiet(agent, True, now * 1000)
+    assert [e for e, _ in alerts.sent] == ["quiet"]
+    assert alerts.sent[0][1].startswith("Builder on host1 has been busy for 12")
+    assert "writing nothing for 31 min" in alerts.sent[0][1]
+    wrote[0] = time.time()
+    sup._quiet(agent, True)
+    assert alerts.sent[-1] == ("active", "Builder on host1 is writing again")
+
+
+def test_a_short_quiet_turn_or_a_finished_one_is_no_news(home: Path, monkeypatch) -> None:
+    sup, agent, alerts = _watcher(home, monkeypatch)
+    now = time.time()
+    monkeypatch.setattr(ca, "last_write", lambda real, sid: now - 3 * ca.QUIET_SILENT_S)
+    sup._quiet(agent, True, (now - ca.QUIET_BUSY_S + 600) * 1000)  # a build, not yet 2 h
+    sup._quiet(agent, False)
+    sup._quiet(agent, True, now * 1000)  # a new turn starts the count again
+    assert alerts.sent == []
+
+
+def test_long_busy_while_writing_is_no_news(home: Path, monkeypatch) -> None:
+    sup, agent, alerts = _watcher(home, monkeypatch)
+    now = time.time()
+    monkeypatch.setattr(ca, "last_write", lambda real, sid: time.time())
+    sup._quiet(agent, True, (now - 8 * ca.QUIET_BUSY_S) * 1000)  # a queue worked through
+    sup._quiet(agent, True)
+    assert alerts.sent == []
+
+
+def test_a_quiet_agent_that_stops_clears_as_no_longer_busy(home: Path, monkeypatch) -> None:
+    sup, agent, alerts = _watcher(home, monkeypatch)
+    monkeypatch.setattr(ca, "last_write", lambda real, sid: None)
+    sup._quiet(agent, True, (time.time() - ca.QUIET_BUSY_S - 60) * 1000)
+    sup._quiet(agent, False)
+    assert alerts.sent[-1] == ("active", "Builder on host1 is no longer busy")
+
+
+def test_a_failed_quiet_alert_is_sent_again(home: Path, monkeypatch) -> None:
+    sup, agent, alerts = _watcher(home, monkeypatch, ok=False)
+    monkeypatch.setattr(ca, "last_write", lambda real, sid: None)
+    sup._quiet(agent, True, (time.time() - ca.QUIET_BUSY_S - 60) * 1000)
+    sup._quiet(agent, True)
+    assert [e for e, _ in alerts.sent] == ["quiet", "quiet"]
+
+
 def test_a_start_forgets_the_previous_processs_screen(home: Path, monkeypatch,
                                                        no_tmux) -> None:
     a = _agent(home, "reviewer")
