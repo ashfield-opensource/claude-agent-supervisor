@@ -291,9 +291,22 @@ differs is held, logged, and reported once through `AGENTS_ALERT_CMD`
 agents, and only between two saved accounts: it records the new account for
 each and writes Claude Code's own approval of that one move
 (`approvedAccountMoves` in `~/.claude.json`), so the agents resume with no
-dialog. An agent last run under an account that isn't saved is not moved.
+dialog. An agent last run under an account that isn't saved is not moved:
+the log and the alert say so, with the start of that account's ID.
 An agent found at the dialog outside a switch is stopped and reported
 (`account-dialog`), never answered.
+
+**An account that was never saved.** `auth` can approve a move only from a
+saved account. If you can still log in to the old one, `claude-agents auth
+OLD` logs in to it and saves it, and `claude-agents auth NAME` then moves the
+agent; every agent on the host switches twice. If you can't, Claude Code's
+question has to be answered by hand. Removing `account` from the agent's JSON
+isn't enough by itself: the agent starts, meets the question and is stopped.
+So first `claude-agents stop AGENT`, run `claude --resume SESSION-ID` in the
+agent's directory, answer the question with "don't ask again", and quit. Then
+remove `account` from its JSON and `claude-agents start AGENT`. If the
+question offers only a copy, that copy is a new session: adopt it instead
+(`claude-agents adopt --session NEW-ID --name AGENT --replace`).
 
 **After a switch, `auth` checks that every agent comes back** (up to 4
 minutes). It reads each agent's screen; inside its own switch it answers
@@ -315,8 +328,10 @@ old one leaves, and a step that fails is undone, so the name always has an
 agent (the old one, stopped, if the move didn't finish). A dialog with neither choice
 stops the agent and leaves it for a person. Each agent that comes back at work with "/remote-control is
 active" is sent a short message saying it was restarted. It then prints one
-line per agent (name, session ID, remote control, state) and exits 1 if any
-didn't come back.
+line per agent (name, session ID, remote control, state). For one left with
+no remote control it says whether that dropped after the switch or has no
+record since it. If any didn't come back, it exits 1 and its last line names
+them, each with its outcome.
 
 **An alert when the account is nearly used up.** With `AGENTS_ACCOUNTS`
 (saved account names, in the order the alert lists them), the supervisor

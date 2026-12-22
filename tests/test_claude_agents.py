@@ -1280,6 +1280,35 @@ def test_the_supervisor_holds_an_agent_whose_account_moved(auth_home: Path, monk
     assert sup._account_ok(a, "uuid-a")
 
 
+def test_the_supervisor_says_auth_cant_move_an_agent_from_an_unsaved_account(
+        auth_home: Path, monkeypatch, capsys) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    _saved(auth_home, "first", "uuid-a")
+    a = _agent(auth_home, "reviewer")
+    a.update(account="12345678-9abc")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    sup = ca.Supervisor(cfg)
+    assert not sup._account_ok(a, "uuid-a")
+    why = ("`claude-agents auth` can't move it, as that account was never saved here: log in to "
+           "that account with `claude-agents auth OLD`, which saves it, then `claude-agents auth "
+           "NAME` moves it; without that account, see \"An account that was never saved\" in the "
+           "README")
+    assert alerts.sent == [("account-moved", "reviewer on host1 last ran under an unsaved account "
+                            f"(12345678), and the live account is first; held: {why}")]
+    assert "An account that was never saved" in (
+        SCRIPT.parent / "README.md").read_text()
+    # What the message says to do works: with the old account saved, the move
+    # to the live one is approved, so Claude Code won't ask about it.
+    assert ca.move_agents([a], "first") == ["reviewer"]
+    assert ca.MOVES_KEY not in ca.read_json(ca._live_files()[0])
+    _saved(auth_home, "old", "12345678-9abc")
+    _saved(auth_home, "first", "uuid-a")
+    assert ca.move_agents([a], "first") == []
+    assert ca.read_json(ca._live_files()[0])[ca.MOVES_KEY]
+    assert sup._account_ok(a, "uuid-a")
+
+
 def test_alerts_never_carry_an_email_shaped_name(auth_home: Path) -> None:
     _saved(auth_home, "me@example.com", "uuid-m")
     assert ca.account_name("uuid-m") == "a saved account"
@@ -1470,7 +1499,18 @@ def test_settle_reads_remote_control_from_the_record_when_the_screen_lost_it(
     lines, ok = ca.settle([a, b], wait=10, poll=1, clock=panes.clock, sleep=panes.sleep)
     assert not ok
     assert lines[0] == f"Builder ({a.sid}): remote control yes; back at work, woken"
-    assert lines[1].startswith(f"Other ({b.sid}): remote control no; stuck at")
+    assert lines[1] == (f"Other ({b.sid}): remote control no; stuck at: a screen with no "
+                        "remote control; no record of Remote Control since the switch")
+
+
+def test_settle_says_when_remote_control_dropped_after_the_switch(home: Path, monkeypatch) -> None:
+    a = ca.create(_cfg(home), "Builder")
+    panes = _Panes(monkeypatch, {a.sid: ["⏺ Working…\n"]})
+    ca.project_dir(a.real).mkdir(parents=True, exist_ok=True)
+    _record(a, _rc("Remote Control disconnected — account changed", time.time()))
+    lines, ok = ca.settle([a], wait=10, poll=1, clock=panes.clock, sleep=panes.sleep)
+    assert not ok
+    assert lines[0].endswith("; Remote Control dropped after the switch")
 
 
 def test_settle_stops_one_without_dont_ask_again(home: Path, monkeypatch) -> None:
@@ -1657,9 +1697,17 @@ def test_auth_reports_and_exits_1_when_one_doesnt_come_back(auth_home: Path, mon
     _saved(auth_home, "second", "uuid-b")
     _saved(auth_home, "first", "uuid-a")
     _agent(auth_home, "reviewer")
-    monkeypatch.setattr(ca, "settle", lambda agents, **kw: (["reviewer (x): stuck at: y"], False))
-    with pytest.raises(SystemExit, match="not every agent came back"):
+
+    def settle(agents, kinds, **kw):
+        kinds += [("builder", "back"), ("reviewer", "stuck: no-remote-control"),
+                  ("other", "back, on a copy"), ("tester", "stopped: no-choice")]
+        return ["reviewer (x): stuck at: y"], False
+
+    monkeypatch.setattr(ca, "settle", settle)
+    with pytest.raises(SystemExit) as exc:
         ca.cmd_auth(cfg, _args(name="second"))
+    assert str(exc.value) == ("claude-agents: 2 of 4 agents didn't come back: "
+                              "reviewer (stuck: no-remote-control), tester (stopped: no-choice)")
     assert "reviewer (x): stuck at: y" in capsys.readouterr().out
     assert ca.switching_since() is None
 

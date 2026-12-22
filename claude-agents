@@ -1023,12 +1023,22 @@ class Supervisor:
         if agent.sid not in self.account_held:
             self.account_held.add(agent.sid)
             was, now = account_name(recorded), account_name(account)
+            moves, until = ("`claude-agents auth NAME` moves it",
+                            "held until `claude-agents auth` moves it")
+            if recorded not in {_uuid(a) for a in saved_accounts().values()}:
+                # `auth` moves an agent between saved accounts only.
+                was += f" ({_short_id(recorded)})"
+                moves = ("`claude-agents auth` can't move it, as that account was never saved "
+                         "here: log in to that account with `claude-agents auth OLD`, which "
+                         "saves it, then `claude-agents auth NAME` moves it; without that "
+                         "account, see \"An account that was never saved\" in the README")
+                until = "held: " + moves
             log(f"{agent.name}: last ran under {was}, the live account is {now}; "
-                "not started (`claude-agents auth NAME` moves it)")
+                f"not started ({moves})")
             if self.cfg.alert_cmd:
                 send_alert(self.cfg, agent, "account-moved",
                            f"{agent.name} on {self.cfg.host} last ran under {was}, and the "
-                           f"live account is {now}; held until `claude-agents auth` moves it")
+                           f"live account is {now}; {until}")
         return False
 
     def _account_dialog(self, agent: Agent) -> bool:
@@ -1785,6 +1795,11 @@ def account_name(uid: str | None) -> str:
     return "a saved account" if name else "an unsaved account"
 
 
+def _short_id(uid: str) -> str:
+    """The first 8 characters of an account's ID: tells two unsaved ones apart."""
+    return re.sub(r"[^a-z0-9]", "", uid.lower())[:8] or "unknown"
+
+
 MOVES_KEY = "approvedAccountMoves"
 
 
@@ -1858,7 +1873,7 @@ def save_live(fallback: str | None = None) -> str | None:
     name = next((n for n, a in saved_accounts().items() if uid and _uuid(a) == uid), None)
     email = str(live["oauthAccount"].get("emailAddress") or "").lower()
     name = (name or fallback or (email if ACCOUNT_RE.fullmatch(email) else None)
-            or "account-" + (re.sub(r"[^a-z0-9]", "", uid.lower())[:8] or "unknown"))
+            or "account-" + _short_id(uid))
     _write_600(account_file(name), live)
     return name
 
@@ -1917,7 +1932,9 @@ def cmd_auth(cfg: Config, args) -> None:
     for line in lines:
         print("  " + line)
     if not ok:
-        sys.exit("claude-agents: not every agent came back; see above")
+        failed = [f"{n} ({k})" for n, k in kinds if not k.startswith("back")]
+        sys.exit(f"claude-agents: {len(failed)} of {len(kinds)} agents didn't come back: "
+                 + ", ".join(failed))
 
 
 def _auth(cfg: Config, args) -> list | None:
@@ -2224,6 +2241,10 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
             text = screen(a.sid) if p and not p.dead else None
             what = ("not running" if text is None else
                     f"stuck at: {waiting_prompt(text) or _unread_dialog(text)}")
+            if text is not None and rc == "no":
+                what += "; " + ("Remote Control dropped after the switch"
+                                if rc_lost_record(a.real, a.sid, int(since_ms)) else
+                                "no record of Remote Control since the switch")
         if v["copied"]:
             what += (f"; carries on as a copy of {v['copied']}, under a new session ID "
                      "and so a new XMPP address")
