@@ -938,6 +938,7 @@ class Supervisor:
         self.busy_since: dict[str, float] = {}  # agents mid-turn: since when (epoch seconds)
         self.quiet: set[str] = set()  # agents alerted as quiet
         self.account_held: set[str] = set()  # agents held for a moved account
+        self.rc_account: set[str] = set()  # those whose Remote Control is left down for one
         self.rc_up: dict[str, int] = {}  # startedAt of a process seen with Remote Control up
         self.limits: dict[str, str] = {}  # agents whose screen shows a notice: its kind
         self.limits_said: dict[str, str | None] = {}  # what the last limit alert said
@@ -1014,25 +1015,17 @@ class Supervisor:
         place an agent moves between accounts). Claude Code asks too, but
         its "don't ask again" is kept per host, so the guard is ours."""
         recorded = agent.meta.get("account")
-        if not account or recorded == account:
+        if not account or recorded in (None, account):
             self.account_held.discard(agent.sid)
-            return True
-        if recorded is None:
-            agent.update(account=account)
+            if account and not (recorded and agent.meta.get("account_org")):
+                # With its organization, `auth` can approve a move from this
+                # account even if it is never saved.
+                agent.update(account=account, account_org=live_org(account))
             return True
         if agent.sid not in self.account_held:
             self.account_held.add(agent.sid)
-            was, now = account_name(recorded), account_name(account)
-            moves, until = ("`claude-agents auth NAME` moves it",
-                            "held until `claude-agents auth` moves it")
-            if recorded not in {_uuid(a) for a in saved_accounts().values()}:
-                # `auth` moves an agent between saved accounts only.
-                was += f" ({_short_id(recorded)})"
-                moves = ("`claude-agents auth` can't move it, as that account was never saved "
-                         "here: log in to that account with `claude-agents auth OLD`, which "
-                         "saves it, then `claude-agents auth NAME` moves it; without that "
-                         "account, see \"An account that was never saved\" in the README")
-                until = "held: " + moves
+            was, now, moves = self._account_moved(agent, account)
+            until = f"held until {moves}"
             log(f"{agent.name}: last ran under {was}, the live account is {now}; "
                 f"not started ({moves})")
             if self.cfg.alert_cmd:
@@ -1040,6 +1033,21 @@ class Supervisor:
                            f"{agent.name} on {self.cfg.host} last ran under {was}, and the "
                            f"live account is {now}; {until}")
         return False
+
+    def _account_moved(self, agent: Agent, account: str) -> tuple[str, str, str]:
+        """For a message about an agent whose recorded account isn't the live
+        ``account``: the two accounts' names, and the command that moves it."""
+        recorded = agent.meta["account"]
+        was, now = account_name(recorded), account_name(account)
+        saved = {_uuid(a) for a in saved_accounts().values()}
+        if recorded not in saved:
+            was += f" ({_short_id(recorded)})"
+        if account not in saved:
+            now += f" ({_short_id(account)})"
+        if old_login(agent, saved_accounts()) is None:
+            return was, now, ("`claude-agents auth NAME adopt` moves it (that account was never "
+                              "saved here: see \"An account that was never saved\" in the README)")
+        return was, now, "`claude-agents auth NAME` moves it"
 
     def _account_dialog(self, agent: Agent) -> bool:
         """Claude Code's "belongs to another account" dialog outside `auth`'s
@@ -1212,7 +1220,10 @@ class Supervisor:
     def _reconnect(self, agent: Agent, live: dict) -> None:
         """Type /remote-control into a session whose Remote Control dropped,
         once it is idle (so it isn't queued behind a turn), at most every
-        RC_RETRY_S. Claude Code reconnects it to the account now logged in."""
+        RC_RETRY_S. Claude Code reconnects it to the account now logged in,
+        and a session of another account carries on there as a copy, under a
+        new ID the agent's record doesn't have. So while the live account
+        isn't the agent's own, nothing is typed; that is said once."""
         now = time.monotonic()
         if live.get("status") != "idle" or now < self.rc_typed.get(agent.sid, -RC_RETRY_S) + RC_RETRY_S:
             return
@@ -1228,11 +1239,25 @@ class Supervisor:
                 and self.rc_up.get(agent.sid) != since
                 and not rc_active_record(agent.real, agent.sid, since))):
             self.rc_seen.pop(agent.sid, None)
+            self.rc_account.discard(agent.sid)
             return
         # Down on two checks RC_CONFIRM_S apart, and never typed into an open dialog.
         first = self.rc_seen.setdefault(agent.sid, now)
         if now - first < RC_CONFIRM_S or waiting_prompt(screen(agent.sid)):
             return
+        account, recorded = live_uuid(), agent.meta.get("account")
+        if account and recorded and account != recorded:
+            if agent.sid not in self.rc_account:
+                self.rc_account.add(agent.sid)
+                was, now_in, moves = self._account_moved(agent, account)
+                what = (f"runs under {was}, and the live account is now {now_in}; its Remote "
+                        f"Control is down and stays down until {moves}")
+                log(f"{agent.name}: {what}")
+                if self.cfg.alert_cmd:
+                    send_alert(self.cfg, agent, "account-moved",
+                               f"{agent.name} on {self.cfg.host} {what}")
+            return
+        self.rc_account.discard(agent.sid)
         self.rc_seen.pop(agent.sid, None)
         self.rc_typed[agent.sid] = now
         tmux("send-keys", "-t", f"={agent.sid}:", "-l", "/remote-control")
@@ -1787,6 +1812,13 @@ def live_uuid() -> str | None:
     return uid if isinstance(uid, str) and uid else None
 
 
+def live_org(uid: str) -> str | None:
+    """The live login's organization ID, if the live account is ``uid``."""
+    acct = read_json(_live_files()[0]).get("oauthAccount")
+    org = acct.get("organizationUuid") if isinstance(acct, dict) else None
+    return org if isinstance(org, str) and org and acct.get("accountUuid") == uid else None
+
+
 def account_name(uid: str | None) -> str:
     """A saved account's name for an ID, for logs and alerts; never an email."""
     name = next((n for n, a in saved_accounts().items() if uid and _uuid(a) == uid), None)
@@ -1809,7 +1841,7 @@ def _login_key(parts: dict) -> str:
 
 
 def approve_move(old: dict, new: dict) -> None:
-    """Tell Claude Code that sessions started under saved account ``old``
+    """Tell Claude Code that sessions started under account ``old``
     may resume under saved account ``new``: the setting its "don't ask
     again" answer writes to ~/.claude.json. Only `auth` calls this, for its
     own switch, so no session ever waits at that dialog."""
@@ -1835,28 +1867,40 @@ def forget_moves(uid: str) -> int:
     return len(moves) - len(keep)
 
 
-def move_agents(agents: list, new_name: str) -> list[str]:
+def old_login(a: Agent, saved: dict[str, dict]) -> dict | None:
+    """The account agent ``a`` last ran under, as far as approving a move
+    from it needs: the saved one, else its two IDs from the agent's record.
+    None when neither has its organization, which the approval names."""
+    was, org = a.meta.get("account"), a.meta.get("account_org")
+    if found := next((s for s in saved.values() if was and _uuid(s) == was), None):
+        return found
+    return {"oauthAccount": {"accountUuid": was, "organizationUuid": org}} if was and org else None
+
+
+def move_agents(agents: list, new_name: str, adopt=()) -> list[str]:
     """Move each agent to saved account ``new_name``: approve the move from
-    the saved account it last ran under and record the new one. An agent
-    whose last account isn't a saved one is left as it is (the supervisor
-    holds it). Returns the names of those left."""
+    the account it last ran under and record the new one. An agent whose
+    last account can't be named to Claude Code (`old_login`) is left as it
+    is (the supervisor holds it), unless its ID is in ``adopt``: then the
+    new account is recorded with no approval, and `settle` answers the
+    question it meets. Returns the names of those left."""
     saved = saved_accounts()
     new = saved[new_name]
-    by_uid = {_uuid(a): (n, a) for n, a in saved.items()}
+    to = {"account": _uuid(new), "account_org": new["oauthAccount"].get("organizationUuid")}
     left = []
     for a in agents:
         was = a.meta.get("account")
         if was == _uuid(new):
             continue
         if was is None:
-            a.update(account=_uuid(new))
+            a.update(**to)
             continue
-        if was not in by_uid:
+        if (old := old_login(a, saved)) is not None:
+            approve_move(old, new)
+        elif a.sid not in adopt:
             left.append(a.name)
             continue
-        old_name, old = by_uid[was]
-        approve_move(old, new)
-        a.update(account=_uuid(new))
+        a.update(**to)
         log(f"{a.name}: moved from account {account_name(was)} to {account_name(_uuid(new))}")
     return left
 
@@ -1952,6 +1996,8 @@ def _auth(cfg: Config, args) -> list | None:
     if action == "delete":
         return _auth_delete(cfg, name)
     agents = [a for a in list_agents(cfg.root) if not a.meta.get("stopped")]
+    # Only those this switch starts again: `settle` watches no others.
+    adopt = {a.sid for a in agents} if action == "adopt" else set()
     agents_ok, cleared, prev = True, False, None
     mark_switching(True)
     for a in agents:
@@ -1968,7 +2014,7 @@ def _auth(cfg: Config, args) -> list | None:
             else:
                 put_live(saved[name])
                 print(f"switched to {name}")
-            _move_all(cfg, name)
+            _move_all(cfg, name, adopt)
             return agents
         prev = save_live()
         if prev:
@@ -1987,7 +2033,7 @@ def _auth(cfg: Config, args) -> list | None:
         _write_600(account_file(name), live)
         cleared = False
         print(f"logged in and saved as {name}")
-        _move_all(cfg, name)
+        _move_all(cfg, name, adopt)
     finally:
         # However it ended (Ctrl-C included), never resume the agents logged
         # out: they'd sit at a login prompt the supervisor can't answer.
@@ -2434,12 +2480,13 @@ def take_copy(a: Agent, new: str) -> Agent:
     return b
 
 
-def _move_all(cfg: Config, name: str) -> None:
+def _move_all(cfg: Config, name: str, adopt=()) -> None:
     """Inside `auth`'s switch: move every agent, stopped ones too, to ``name``."""
-    left = move_agents(list_agents(cfg.root), name)
+    left = move_agents(list_agents(cfg.root), name, adopt)
     if left:
-        print("claude-agents: last ran under an account that isn't saved, so not moved "
-              f"(the supervisor holds them): {', '.join(left)}", file=sys.stderr)
+        print("claude-agents: last ran under an account that was never saved here, so not "
+              f"moved: {', '.join(left)}. `claude-agents auth {name} adopt` moves those that "
+              "aren't stopped", file=sys.stderr)
 
 
 def _auth_delete(cfg: Config, name: str) -> None:
@@ -3004,8 +3051,9 @@ def main(argv: list[str] | None = None) -> None:
                    help="seconds to wait for the supervisor to start it (0: don't)")
     p = sub.add_parser("auth")
     p.add_argument("name", nargs="?")
-    p.add_argument("action", nargs="?", choices=("force", "delete"),
+    p.add_argument("action", nargs="?", choices=("force", "adopt", "delete"),
                    help="force: log in afresh as NAME, ignoring its saved login; "
+                        "adopt: also move agents whose last account was never saved; "
                         "delete: delete NAME's saved login, switching nothing")
     args = ap.parse_args(argv)
     cfg = load_config()

@@ -86,9 +86,11 @@ claude-agents retire AGENT                  stop it and move it to AGENTS_ROOT/.
 claude-agents revive AGENT                  move it back; it resumes where it left off
 claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--dry-run] [--replace]
                                             take over a session running elsewhere
-claude-agents auth [NAME [force|delete]]    the Claude account in use; switch every agent
+claude-agents auth [NAME [force|adopt|delete]]  the Claude account in use; switch every agent
                                             to saved account NAME, or log in and save it;
-                                            force: log in afresh; delete: forget NAME
+                                            force: log in afresh; delete: forget NAME;
+                                            adopt: also move agents whose last account
+                                            was never saved
 ```
 
 In tmux, each agent is a session named by its session ID, with its one
@@ -288,25 +290,28 @@ agent's JSON records `account`, the account it last started under, and the
 supervisor starts an agent only under that account: one whose account
 differs is held, logged, and reported once through `AGENTS_ALERT_CMD`
 (`account-moved`) until `auth` moves it. Only a switch by `auth` moves
-agents, and only between two saved accounts: it records the new account for
+agents, and only to a saved account: it records the new account for
 each and writes Claude Code's own approval of that one move
 (`approvedAccountMoves` in `~/.claude.json`), so the agents resume with no
-dialog. An agent last run under an account that isn't saved is not moved:
-the log and the alert say so, with the start of that account's ID.
+dialog. The log and the alert name an account that isn't saved by the start
+of its ID. While the live account isn't an agent's own, the supervisor also
+doesn't type `/remote-control` into it if its Remote Control drops: Claude
+Code would carry it on as a copy under the live account, with a new ID. It
+says so once (`account-moved`), and `auth` moves the agent.
 An agent found at the dialog outside a switch is stopped and reported
 (`account-dialog`), never answered.
 
-**An account that was never saved.** `auth` can approve a move only from a
-saved account. If you can still log in to the old one, `claude-agents auth
-OLD` logs in to it and saves it, and `claude-agents auth NAME` then moves the
-agent; every agent on the host switches twice. If you can't, Claude Code's
-question has to be answered by hand. Removing `account` from the agent's JSON
-isn't enough by itself: the agent starts, meets the question and is stopped.
-So first `claude-agents stop AGENT`, run `claude --resume SESSION-ID` in the
-agent's directory, answer the question with "don't ask again", and quit. Then
-remove `account` from its JSON and `claude-agents start AGENT`. If the
-question offers only a copy, that copy is a new session: adopt it instead
-(`claude-agents adopt --session NEW-ID --name AGENT --replace`).
+**An account that was never saved.** Approving a move needs the old
+account's two IDs, not its login. Each agent's JSON keeps them (`account`
+and `account_org`), so `auth` can move an agent whose account was changed by
+hand and never saved. A record from an older version has no `account_org`
+until the agent next starts under its own account. If that account is gone,
+the agent is held, and the message says to run `claude-agents auth NAME
+adopt`. That is a switch like any other (every agent restarts, and NAME may
+be the account in use), but it also moves those agents, without the
+approval: each meets Claude Code's question, and `auth` answers it as below,
+following a copy if that is all it offers. A stopped agent isn't adopted,
+since nothing would watch it: `claude-agents start` it first.
 
 **After a switch, `auth` checks that every agent comes back** (up to 4
 minutes). It reads each agent's screen; inside its own switch it answers

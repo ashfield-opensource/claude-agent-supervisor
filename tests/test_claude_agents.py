@@ -299,6 +299,38 @@ def test_a_disconnected_idle_session_gets_remote_control_typed(home: Path, monke
     assert no_tmux.count(typed) == 1  # reconnected: nothing to do
 
 
+def test_remote_control_isnt_typed_while_another_account_is_live(home: Path, monkeypatch,
+                                                                no_tmux) -> None:
+    """It would carry on as a copy, under an ID the record doesn't have."""
+    a = _agent(home, "reviewer")
+    a.update(account="aaaaaaaa-1", account_org="org-a")
+    started = time.time() - 100
+    live = {"sessionId": a.sid, "name": "reviewer", "status": "idle",
+            "startedAt": int(started * 1000)}
+    monkeypatch.setattr(ca, "live_session", lambda pid: live)
+    monkeypatch.setattr(ca, "screen", lambda name: "")
+    account = ["bbbbbbbb-2"]
+    monkeypatch.setattr(ca, "live_uuid", lambda: account[0])
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    clock = [1000.0]
+    monkeypatch.setattr(ca.time, "monotonic", lambda: clock[0])
+    _record(a, _rc("Remote Control disconnected — account changed", started + 10))
+    sup = ca.Supervisor(_cfg(home, alert_cmd="true", host="host1"))
+    for _ in range(4):
+        sup._follow(a, ca.Pane(False, 1, ""))
+        clock[0] += ca.RC_CONFIRM_S
+    typed = ("send-keys", "-t", f"={a.sid}:", "-l", "/remote-control")
+    assert typed not in no_tmux
+    assert alerts.sent == [("account-moved", "reviewer on host1 runs under an unsaved account "
+                            "(aaaaaaaa), and the live account is now an unsaved account "
+                            "(bbbbbbbb); its Remote Control is down and stays down until "
+                            "`claude-agents auth NAME` moves it")]
+    account[0] = "aaaaaaaa-1"                # its own again: reconnected as usual
+    sup._follow(a, ca.Pane(False, 1, ""))
+    assert no_tmux.count(typed) == 1
+
+
 def test_remote_control_that_never_came_up_is_typed(home: Path, monkeypatch, no_tmux) -> None:
     """An account dialog answered by hand leaves Remote Control unstarted,
     with no "disconnected" record: after RC_START_S it counts as down."""
@@ -1259,7 +1291,50 @@ def test_an_agent_last_run_under_an_unsaved_account_isnt_moved(auth_home: Path, 
     ca.cmd_auth(cfg, _args(name="second"))
     assert ca.read_json(a.json_path)["account"] == "uuid-gone"
     assert ca.MOVES_KEY not in ca.read_json(ca._live_files()[0])
-    assert "not moved" in capsys.readouterr().err
+    assert "`claude-agents auth second adopt` moves" in capsys.readouterr().err
+
+
+def test_auth_adopt_moves_them_unapproved_but_not_a_stopped_one(auth_home: Path, monkeypatch,
+                                                               capsys) -> None:
+    cfg = _cfg(auth_home)
+    _saved(auth_home, "second", "uuid-b")
+    a, b = _agent(auth_home, "reviewer"), _agent(auth_home, "idle")
+    a.update(account="uuid-gone")
+    b.update(account="uuid-gone", stopped=True)
+    settled = []
+    monkeypatch.setattr(ca, "settle", lambda agents, **kw: (
+        settled.extend(x.name for x in agents), ([], True))[1])
+    ca.cmd_auth(cfg, _args(name="second", action="adopt"))   # already in use
+    assert ca.read_json(a.json_path)["account"] == "uuid-b"
+    assert ca.read_json(b.json_path)["account"] == "uuid-gone"
+    assert ca.MOVES_KEY not in ca.read_json(ca._live_files()[0])
+    assert settled == ["reviewer"]           # it answers the question
+    assert "not moved: idle." in capsys.readouterr().err
+
+
+def test_an_account_changed_by_hand_can_be_moved_from_unsaved(auth_home: Path) -> None:
+    cfg = _cfg(auth_home)
+
+    def by_hand(uid: str, org: str) -> None:
+        _login(auth_home, uid, "tok")
+        conf = ca.read_json(ca._live_files()[0])
+        conf["oauthAccount"]["organizationUuid"] = org
+        ca._live_files()[0].write_text(json.dumps(conf))
+    by_hand("uuid-a", "org-a")
+    a, old = _agent(auth_home, "reviewer"), _agent(auth_home, "older")
+    old.update(account="uuid-a")             # a record without its organization
+    sup = ca.Supervisor(cfg)
+    assert sup._account_ok(a, "uuid-a") and sup._account_ok(old, "uuid-a")
+    assert ca.saved_accounts() == {}         # and no login was copied for it
+    by_hand("uuid-b", "org-b")
+    assert not sup._account_ok(a, "uuid-b")
+    ca.save_live("second")
+    ca.cmd_auth(cfg, _args(name="second"))
+    assert ca.read_json(ca._live_files()[0])[ca.MOVES_KEY] == {
+        "login:uuid-a:org-a>login:uuid-b:org-b": True}
+    for x in (a, old):
+        meta = ca.read_json(x.json_path)
+        assert (meta["account"], meta["account_org"]) == ("uuid-b", "org-b")
 
 
 def test_the_supervisor_holds_an_agent_whose_account_moved(auth_home: Path, monkeypatch) -> None:
@@ -1275,12 +1350,12 @@ def test_the_supervisor_holds_an_agent_whose_account_moved(auth_home: Path, monk
     assert not sup._account_ok(a, "uuid-b")
     assert not sup._account_ok(a, "uuid-b")
     assert alerts.sent == [("account-moved", "reviewer on host1 last ran under first, and "
-                            "the live account is second; held until `claude-agents auth` "
-                            "moves it")]
+                            "the live account is second; held until `claude-agents auth "
+                            "NAME` moves it")]
     assert sup._account_ok(a, "uuid-a")
 
 
-def test_the_supervisor_says_auth_cant_move_an_agent_from_an_unsaved_account(
+def test_the_supervisor_says_how_to_move_an_agent_from_an_unsaved_account(
         auth_home: Path, monkeypatch, capsys) -> None:
     cfg = _cfg(auth_home, alert_cmd="true", host="host1")
     _saved(auth_home, "first", "uuid-a")
@@ -1290,16 +1365,15 @@ def test_the_supervisor_says_auth_cant_move_an_agent_from_an_unsaved_account(
     monkeypatch.setattr(ca, "send_alert", alerts)
     sup = ca.Supervisor(cfg)
     assert not sup._account_ok(a, "uuid-a")
-    why = ("`claude-agents auth` can't move it, as that account was never saved here: log in to "
-           "that account with `claude-agents auth OLD`, which saves it, then `claude-agents auth "
-           "NAME` moves it; without that account, see \"An account that was never saved\" in the "
-           "README")
     assert alerts.sent == [("account-moved", "reviewer on host1 last ran under an unsaved account "
-                            f"(12345678), and the live account is first; held: {why}")]
+                            "(12345678), and the live account is first; held until "
+                            "`claude-agents auth NAME adopt` moves it (that account was never "
+                            "saved here: see \"An account that was never saved\" in the "
+                            "README)")]
     assert "An account that was never saved" in (
         SCRIPT.parent / "README.md").read_text()
-    # What the message says to do works: with the old account saved, the move
-    # to the live one is approved, so Claude Code won't ask about it.
+    # Or, with the old account saved, the move to the live one is approved,
+    # so Claude Code won't ask about it.
     assert ca.move_agents([a], "first") == ["reviewer"]
     assert ca.MOVES_KEY not in ca.read_json(ca._live_files()[0])
     _saved(auth_home, "old", "12345678-9abc")
