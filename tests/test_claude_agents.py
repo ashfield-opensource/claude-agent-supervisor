@@ -1845,6 +1845,41 @@ def test_adopt_replace_keeps_model_and_env_and_retires_the_old(home: Path, monke
         (copy, "opus", {"XMPP_AUTO_JOIN": ""})]
     assert (cfg.root / ".retired" / f"{old.sid}.json").exists()
 
+
+def test_adopt_replace_takes_a_copy_made_in_the_agents_own_directory(home: Path,
+                                                                     monkeypatch) -> None:
+    cfg = _cfg(home)
+    old = _agent(home, "Builder")
+    old.update(model="opus", account="uuid-b", stopped=True)
+    (old.worktree / "work.txt").write_text("kept")
+    copy = str(uuid.uuid4())
+    _conversation(old.worktree, copy)
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
+    args = dict(session=None, dir=str(old.worktree), name="Builder", move=False,
+                dry_run=False, grace=0, wait=0)
+    monkeypatch.setattr(ca, "session_in", lambda real: (copy, []))
+    with pytest.raises(SystemExit, match="already under"):
+        ca.cmd_adopt(cfg, _args(**args, replace=False))
+    with pytest.raises(SystemExit, match="already under"):
+        ca.cmd_adopt(cfg, _args(**{**args, "name": "Other"}, replace=True))
+    ca.cmd_adopt(cfg, _args(**args, replace=True))
+    [new] = ca.list_agents(cfg.root)
+    assert (new.sid, new.name, new.meta["model"], new.meta["account"], new.meta.get("stopped"),
+            new.meta["copied_from"]) == (copy, "Builder", "opus", "uuid-b", None, old.sid)
+    assert (new.worktree / "work.txt").read_text() == "kept"
+    assert ca.has_transcript(new.real, copy)
+    assert (cfg.root / ".retired" / f"{old.sid}.json").exists()
+
+
+def test_the_live_organization_is_only_given_for_the_live_account(auth_home: Path) -> None:
+    _login(auth_home, "uuid-a", "tok")
+    conf = ca.read_json(ca._live_files()[0])
+    conf["oauthAccount"]["organizationUuid"] = "org-a"
+    ca._live_files()[0].write_text(json.dumps(conf))
+    assert ca.live_org("uuid-a") == "org-a"
+    assert ca.live_org("uuid-b") is None
+
+
 # --- usage alerts (#4) --------------------------------------------------------------
 
 

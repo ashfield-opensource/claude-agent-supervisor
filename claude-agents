@@ -37,8 +37,8 @@ Commands take an agent's name, its session ID, or an unambiguous ID prefix::
     claude-agents revive AGENT              move it back; it resumes its conversation
     claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--replace]
                                             take over a session running elsewhere
-    claude-agents auth [NAME [force|delete]]
     claude-agents recover                   answer account dialogs a switch left behind
+    claude-agents auth [NAME [force|adopt|delete]]
                                             the Claude account in use; switch to NAME,
                                             or log in by hand and save it as NAME;
                                             then check every agent comes back
@@ -1660,7 +1660,13 @@ def cmd_adopt(cfg: Config, args) -> None:
     if any(a.sid == session for a in list_agents(cfg.root)):
         sys.exit(f"claude-agents: session {session} is already an agent here")
     root = cfg.root.resolve()
-    if real == root or root in real.parents:
+    # A copy Claude Code made of an agent's own session runs in that agent's
+    # directory, which may be here: with --replace it takes the agent over.
+    own = next((a for a in list_agents(cfg.root) if a.real == real
+                and not a.worktree.is_symlink()), None)
+    in_place = bool(own and args.name and getattr(args, "replace", False) and not args.move
+                    and own.name.casefold() == args.name.casefold())
+    if (real == root or root in real.parents) and not in_place:
         sys.exit(f"claude-agents: {real} is already under {cfg.root}")
     name = args.name
     if not name:
@@ -1684,6 +1690,7 @@ def cmd_adopt(cfg: Config, args) -> None:
     print(f"Adopting session {session} from {real} as {name}"
           + (f", in place of {replacing.sid}, which is retired" if replacing else "")
           + (f", moving it to {agent.worktree}" if args.move
+             else f", moving its directory to {agent.worktree}" if in_place
              else f" ({agent.worktree} -> {real})")
           + (f"; stopping process {', '.join(map(str, pids))}" if pids else "") + ".")
 
@@ -1714,7 +1721,9 @@ def cmd_adopt(cfg: Config, args) -> None:
     # The conversation is in place before the entries appear, and the JSON
     # comes last, so the supervisor never starts the agent without it.
     try:
-        if args.move:
+        if in_place:
+            agent = take_copy(replacing, session)
+        elif args.move:
             _copy_conversation(session, real, agent.worktree)
             _relocate(real, agent.worktree)
         else:
@@ -1731,7 +1740,7 @@ def cmd_adopt(cfg: Config, args) -> None:
             replacing.update(stopped=was_stopped)  # as it was
         sys.exit(f"claude-agents: could not adopt it: {exc}. Nothing was adopted; "
                  f"the session is stopped and can be resumed where it was.")
-    if replacing:
+    if replacing and not in_place:
         retire(cfg, replacing)
     log(f"adopted {session} as {name}")
     deadline = time.monotonic() + args.wait

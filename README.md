@@ -297,7 +297,10 @@ dialog. The log and the alert name an account that isn't saved by the start
 of its ID. While the live account isn't an agent's own, the supervisor also
 doesn't type `/remote-control` into it if its Remote Control drops: Claude
 Code would carry it on as a copy under the live account, with a new ID. It
-says so once (`account-moved`), and `auth` moves the agent.
+says so once (`account-moved`), and `auth` moves the agent. An
+`AGENTS_ALERT_CMD` that passes on only some kinds of `$ALERT_EVENT` must
+include `account-moved`, or nobody hears of an agent held or left without
+Remote Control.
 An agent found at the dialog outside a switch is stopped and reported
 (`account-dialog`), never answered.
 
@@ -312,6 +315,12 @@ be the account in use), but it also moves those agents, without the
 approval: each meets Claude Code's question, and `auth` answers it as below,
 following a copy if that is all it offers. A stopped agent isn't adopted,
 since nothing would watch it: `claude-agents start` it first.
+
+If `auth` reports an adopted agent as stopped at that question, finish by
+hand. In the agent's directory run `claude --resume SESSION-ID`, answer
+"don't ask again" and quit, then `claude-agents start AGENT`: its record
+already names the new account. If the question offers only a copy, take it,
+quit, and run `claude-agents adopt --session NEW-ID --name AGENT --replace`.
 
 **After a switch, `auth` checks that every agent comes back** (up to 4
 minutes). It reads each agent's screen; inside its own switch it answers
