@@ -18,6 +18,10 @@ tests/test_claude_agents.py    unit tests: python3 -m pytest tests
 tests/test_unstick.py
 ```
 
+Rule for what is written on GitHub:
+
+- **In the text of any GitHub issue or pull request, comments included, a reference to an issue or pull request in another repository MUST be its full HTTPS link,** for example `https://github.com/OWNER/REPO/issues/123`. A bare `#123` is only for the same repository, because GitHub links it to that repository's own number 123.
+
 Facts it depends on (Claude Code 2.1.281; re-check on upgrades):
 
 - Conversations are filed under `~/.claude/projects/<slug>/<session>.jsonl`,
