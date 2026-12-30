@@ -322,12 +322,14 @@ on an encrypted volume, every saved account's refresh token sits there
 unencrypted. Encrypt the volume that holds `/home`.
 
 `claude-agents auth NAME force` logs in afresh as NAME, ignoring its saved
-login (and replacing it), even when NAME is the account in use.
+login (and replacing it), even when NAME is the account in use. A login as
+any other account is refused and nothing is saved; to give NAME to another
+account, delete it first.
 `claude-agents reauth` does that for the account in use, so you needn't know
-which it is; it also works when Claude Code has dropped the login. A login as
-any other account (the browser was signed in as it) is refused, nothing is
-saved, and the login from before is put back if there was one. The agents
-stop for as long as it takes, as in a switch.
+which it is; it also works when Claude Code has dropped the login. In both,
+the login from before is put back when the new one is refused (the browser
+was signed in as somebody else), if there was one. The agents stop for as
+long as it takes, as in a switch.
 Without `force`, naming the account in use renews nothing, so when every agent
 already runs under it `auth` says so and stops none of them.
 `claude-agents auth NAME delete` deletes NAME's saved login, switching

@@ -1644,6 +1644,20 @@ def test_reauth_when_the_login_itself_is_gone(auth_home: Path, monkeypatch, caps
     assert ca.saved_accounts()["first"]["claudeAiOauth"]["refreshToken"] == "tok-a-fresh"
 
 
+def test_force_refuses_a_login_as_another_account_too(auth_home: Path, monkeypatch) -> None:
+    """What `reauth` tells a person to run when no login is left."""
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")                    # live
+    _logs_in(monkeypatch, auth_home, "uuid-c", "tok-c")
+    with pytest.raises(SystemExit, match="that login is an unsaved account .*, not second"):
+        ca.cmd_auth(_cfg(auth_home), _args(name="second", action="force"))
+    assert ca._uuid(ca.saved_accounts()["second"]) == "uuid-b"
+    assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-first"
+    # A name not saved yet takes any login, with force as without.
+    ca.cmd_auth(_cfg(auth_home), _args(name="third", action="force"))
+    assert ca._uuid(ca.saved_accounts()["third"]) == "uuid-c"
+
+
 def test_reauth_names_an_account_that_was_never_saved(auth_home: Path, monkeypatch) -> None:
     _login(auth_home, "uuid-a", "tok-a")
     _logs_in(monkeypatch, auth_home, "uuid-a", "tok-a-fresh")

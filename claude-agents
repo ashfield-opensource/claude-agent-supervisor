@@ -2206,7 +2206,8 @@ def _auth(cfg: Config, args) -> list | None:
             sys.exit(f"claude-agents: `claude auth login` failed; nothing saved as {name}")
         if (live := live_account()) is None:
             sys.exit(f"claude-agents: no login found afterwards; nothing saved as {name}")
-        if action == "reauth" and _uuid(live) != args.uid:
+        want = args.uid if action == "reauth" else _uuid(saved.get(name, {}))
+        if want and _uuid(live) != want:
             # Easily done: the browser is signed in as somebody else. Its
             # login mustn't be saved under this account's name.
             clear_live()
