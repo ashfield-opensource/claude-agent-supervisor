@@ -1226,17 +1226,16 @@ class Supervisor:
         RC_RETRY_S. Claude Code reconnects it to the account now logged in,
         and a session of another account carries on there as a copy, under a
         new ID the agent's record doesn't have. So while the live account
-        isn't the agent's own, nothing is typed; that is said once. Nor is
-        anything typed while the login has run out (signed_out): it can't connect
-        then, and each try pushes the signed-out notice further up the screen,
-        out of `limit_kind`'s sight. With that notice on the screen but the
-        login looking whole (refused by the server, or renewed since by hand)
-        it is tried every RC_NOTICE_RETRY_S."""
+        isn't the agent's own, nothing is typed; that is said once. While the
+        login has run out (signed_out), or the session shows a signed-out
+        notice, it is tried only every RC_NOTICE_RETRY_S: it can't connect
+        then, and each try pushes the notice further up the screen, out of
+        `limit_kind`'s sight. Not never: the login may have been renewed by
+        hand, or be kept elsewhere than in the file, or the clock be wrong."""
         now = time.monotonic()
-        retry = RC_NOTICE_RETRY_S if self.limits.get(agent.sid) == SIGN_IN else RC_RETRY_S
+        retry = (RC_NOTICE_RETRY_S if self.limits.get(agent.sid) == SIGN_IN or signed_out()
+                 else RC_RETRY_S)
         if live.get("status") != "idle" or now < self.rc_typed.get(agent.sid, -retry) + retry:
-            return
-        if signed_out():
             return
         since = int(live.get("startedAt") or 0)
         # Down: disconnected since this process started, or never up in it
@@ -2646,8 +2645,9 @@ class LoginWatch:
             return
         stage = sum(1 for left in LOGIN_STAGES if end - now <= left)
         path = state_dir() / LOGIN_FILE
-        said = read_json(path)
-        before = said.get("stage") if said.get("account") == uid else 0
+        stages = read_json(path).get("stages")  # by account: they are switched back and forth
+        stages = stages if isinstance(stages, dict) else {}
+        before = stages.get(uid)
         before = before if isinstance(before, int) else 0
         if stage == before or now < self.not_before:
             return
@@ -2666,7 +2666,7 @@ class LoginWatch:
                 + ("; alert sent" if self.cfg.alert_cmd else ""))
         try:
             state_dir().mkdir(parents=True, exist_ok=True)
-            _write_600(path, {"account": uid, "stage": stage})
+            _write_600(path, {"stages": {**stages, uid: stage}})
         except OSError as exc:
             self.not_before = now + LOGIN_RETRY_S
             log(f"couldn't record the sign-in warning: {exc}")
@@ -2710,7 +2710,9 @@ class LoginWatch:
 # window). At 1 or 2 it adds "window" (PUSH_WINDOWS: 1 the 5-hour window,
 # 2 the weekly one, 3 a screen's limit with neither at SCREEN_WINDOW_AT) and, for
 # 1 or 2, "resets" (that window's reset, unix seconds), so a 5-hour limit,
-# which passes by itself, can be told from one a seat switch is for. Numbers
+# which passes by itself, can be told from one a seat switch is for. In every
+# state it adds "login_ends", the end of the live sign-in (unix seconds), when
+# the login says it, so that whoever collects the pushes can warn too. Numbers
 # only; no account name and no other key. Each change of state is logged
 # with every window's name, level and reset; never the token.
 # The bearer token is read from AGENTS_USAGE_PUSH_TOKEN_FILE at each push and
@@ -3006,6 +3008,8 @@ class UsageWatch:
             body["window"] = window
             if resets and window != SPEND_WINDOW:
                 body["resets"] = int(resets)
+        if (end := login_end(live_login())) is not None:
+            body["login_ends"] = int(end)
         req = urllib.request.Request(
             self.cfg.push_url, method="POST",
             data=json.dumps(body).encode(),

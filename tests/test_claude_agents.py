@@ -3282,6 +3282,22 @@ def test_a_switch_to_an_account_about_to_end_is_said(home: Path, monkeypatch) ->
     _login_ends(home, clock[0] + 4 * DAY, uid="uuid-b")
     w.check()
     assert len(alerts.sent) == 2
+    _login_ends(home, clock[0] + 5 * DAY)  # and back: said before
+    w.check()
+    assert len(alerts.sent) == 2
+
+
+def test_the_tick_checks_the_end_of_the_sign_in(home: Path, monkeypatch) -> None:
+    sup, _, alerts = _watcher(home, monkeypatch)
+    monkeypatch.setattr(ca, "pane", lambda sid: ca.Pane(False, 1, ""))
+    monkeypatch.setattr(ca, "screen", lambda sid: "")
+    monkeypatch.setattr(ca, "live_session", lambda pid: {})
+    for name in ("_account_dialog", "_close_rc_panel", "_follow"):
+        monkeypatch.setattr(sup, name, lambda *a, **k: False)
+    _login_ends(home, time.time() + 5 * DAY)
+    sup.tick()
+    sup.tick()
+    assert [e for e, _ in alerts.sent] == ["sign-in"]
 
 
 def test_a_failed_sign_in_warning_is_sent_again_later(home: Path, monkeypatch) -> None:
@@ -3322,7 +3338,7 @@ def test_signed_out_needs_both_times_past(home: Path) -> None:
         assert ca.signed_out() is want, (end, access)
 
 
-def test_nothing_is_typed_into_a_session_that_is_signed_out(home: Path, monkeypatch,
+def test_a_signed_out_session_is_typed_into_rarely(home: Path, monkeypatch,
                                                            no_tmux: list) -> None:
     a = _agent(home, "reviewer")
     now = time.time()
@@ -3343,7 +3359,7 @@ def test_nothing_is_typed_into_a_session_that_is_signed_out(home: Path, monkeypa
         return no_tmux.count(typed)
 
     _login_ends(home, now - 60, access=now - 60)
-    assert follow(3600) == 0
+    assert follow(3600) == 2
     _login_ends(home, now + 30 * DAY, access=now + 3600)
     sup.limits[a.sid] = ca.SIGN_IN  # the notice, with a login that looks whole
     assert follow(3600) == 2
@@ -3381,7 +3397,10 @@ def test_auth_with_the_account_in_use_stops_nothing(auth_home: Path, monkeypatch
     a.update(account="uuid-a")
     stopped = []
     monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: stopped.append(sids))
+    ca.account_file("first").write_text(json.dumps(
+        {**ca.live_account(), "claudeAiOauth": {"refreshToken": "older"}}))
     ca.cmd_auth(cfg, _args(name="first"))
+    assert ca.read_json(ca.account_file("first")) == ca.live_account()  # saved again
     out = capsys.readouterr().out
     assert stopped == [] and "already in use, by every agent; nothing stopped" in out
     assert "claude-agents auth first force" in out and "in 6 days" in out
@@ -3405,3 +3424,17 @@ def test_the_switch_alert_and_list_say_the_end(home: Path, monkeypatch, capsys) 
     monkeypatch.setattr(ca, "pane", lambda sid: None)
     ca.cmd_list(cfg, None)
     assert "the sign-in in use ends" in capsys.readouterr().out
+
+
+def test_every_push_carries_the_end_of_the_sign_in(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    _login_ends(tmp_path, 1_800_000_000.5)
+    for windows in (_w((10.0, None)), _w((98.0, None)), _w((100.0, None)), None):
+        usage["windows"] = windows
+        _tick(w, clock)
+    assert [(p["state"], p["login_ends"]) for p in _pushed(op)] == [
+        (n, 1_800_000_000) for n in range(4)]
+    _login_ends(tmp_path, None)
+    _tick(w, clock)
+    assert set(_pushed(op)[-1]) == {"generated", "state"}
+    assert b"uuid" not in b"".join(r.data for r in op.requests)

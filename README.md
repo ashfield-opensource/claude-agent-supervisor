@@ -231,9 +231,9 @@ It never says which account. `claude-agents list` shows the same end, and
 `claude-agents auth` that of each saved account too: a saved account brings
 its old end back when you switch to it. `claude-agents auth NAME force`
 renews one. With a Claude Code that doesn't record the end, nothing is
-said but one line in the log. Once the sign-in has run out, the supervisor
-stops typing `/remote-control` into sessions, which can't connect then; while a
-session only shows a signed-out notice, it tries every 30 minutes.
+said but one line in the log. Once the sign-in has run out, or while a session shows
+a signed-out notice, the supervisor types `/remote-control` into it only every
+30 minutes: it can't connect then.
 
 **A memory ceiling per agent.** An agent's tests run as its children, so
 one runaway test can take the whole host's memory and starve every other
@@ -415,7 +415,10 @@ but full). For 1 and 2 it adds `"resets"` too, that window's
 reset in unix seconds. A 5-hour limit passes by itself within hours; a weekly
 or spend limit is what a seat switch is for, and the inbox can now tell them
 apart. Each change of state is logged with every window's name, level and
-reset. Every value is a number; it carries no account name and no other
+reset. In every state it adds `"login_ends"`, when the sign-in in use ends
+(unix seconds; left out when the login doesn't say), so that whoever collects
+the pushes can warn by a route that needs no agent on this host. A switch
+brings the other account's end with it. Every value is a number; it carries no account name and no other
 key. It reads usage even without `AGENTS_ACCOUNTS`, which only adds the
 alert. The bearer token is 64 hex digits (32 random bytes) in
 `AGENTS_USAGE_PUSH_TOKEN_FILE` (default
