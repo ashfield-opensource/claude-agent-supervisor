@@ -4069,6 +4069,18 @@ def test_the_tick_tells_the_usage_watch_of_a_sign_in_notice(home: Path, monkeypa
     assert seen[-1] is False
 
 
+def test_the_wait_for_the_screens_counts_from_the_first_look(home: Path, monkeypatch) -> None:
+    sup = ca.Supervisor(_cfg(home))
+    seen = []
+    monkeypatch.setattr(sup.usage_watch, "check", lambda agents, **kw: seen.append(kw["sign_in"]))
+    clock = [1000.0]
+    monkeypatch.setattr(ca.time, "monotonic", lambda: clock[0])
+    for _ in range(4):                              # ticks go on in between
+        sup.tick()
+        clock[0] += ca.SCREENS_S / 2
+    assert seen == [None, None, False, False]
+
+
 def test_no_change_until_the_screens_have_been_read(rotor) -> None:
     r, _, clock, usage, started, _ = rotor()
     usage["windows"] = _w(*FULL_WEEK)
