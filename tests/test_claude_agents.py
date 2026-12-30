@@ -1468,8 +1468,53 @@ def test_the_supervisor_says_how_to_move_an_agent_from_an_unsaved_account(
 
 def test_alerts_never_carry_an_email_shaped_name(auth_home: Path) -> None:
     _saved(auth_home, "me@example.com", "uuid-m")
-    assert ca.account_name("uuid-m") == "a saved account"
-    assert ca.account_name("uuid-x") == "an unsaved account"
+    _saved(auth_home, "work-1", "uuid-w")
+    assert ca.account_name("uuid-m") == "me@example.com"
+    assert ca.alert_account_name("uuid-m") == "a saved account"
+    assert ca.alert_account_name("uuid-w") == "work-1"
+    assert ca.alert_account_name("uuid-x") == "an unsaved account (uuidx)"
+    assert ca.alert_account_name(None) == "an unsaved account"
+
+
+def test_the_log_names_accounts_and_the_alerts_dont(auth_home: Path, monkeypatch, capsys) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    _saved(auth_home, "old@example.com", "uuid-o")
+    _saved(auth_home, "new@example.com", "uuid-n")          # live
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    sup = ca.Supervisor(cfg)
+    a = _agent(auth_home, "reviewer")
+    a.update(account="uuid-o", account_org="org-1")
+    assert not sup._account_ok(a, "uuid-n")
+    assert ("reviewer: last ran under old@example.com, the live account is new@example.com"
+            in capsys.readouterr().out)
+    # Its Remote Control down, while another account is live.
+    started = time.time() - 100
+    monkeypatch.setattr(ca, "live_session", lambda pid: {
+        "sessionId": a.sid, "name": "reviewer", "status": "idle",
+        "startedAt": int(started * 1000)})
+    monkeypatch.setattr(ca, "screen", lambda name: "")
+    clock = [1000.0]
+    monkeypatch.setattr(ca.time, "monotonic", lambda: clock[0])
+    _record(a, _rc("Remote Control disconnected — account changed", started + 10))
+    for _ in range(4):
+        sup._follow(a, ca.Pane(False, 1, ""))
+        clock[0] += ca.RC_CONFIRM_S
+    assert ("runs under old@example.com, and the live account is now new@example.com"
+            in capsys.readouterr().out)
+    # The sign-in's end.
+    _login_ends(auth_home, time.time() + DAY, uid="uuid-n")
+    ca.LoginWatch(cfg).check()
+    assert "the sign-in in use, new@example.com, ends" in capsys.readouterr().out
+    # The switch itself, and the list.
+    ca.cmd_auth(cfg, _args(name="new@example.com"))
+    assert ("reviewer: moved from account old@example.com to new@example.com"
+            in capsys.readouterr().out)
+    monkeypatch.setattr(ca, "pane", lambda sid: None)
+    ca.cmd_list(cfg, _args())
+    assert "account in use: new@example.com" in capsys.readouterr().out
+    assert [e for e, _ in alerts.sent] == ["account-moved", "account-moved", "sign-in", "switch"]
+    assert "@" not in "".join(text for _, text in alerts.sent)
 
 
 def test_the_dialog_outside_a_switch_stops_the_agent(auth_home: Path, monkeypatch) -> None:
@@ -1540,6 +1585,70 @@ def test_force_on_the_account_in_use_takes_the_same_login(auth_home: Path, monke
     monkeypatch.setattr(ca.subprocess, "run", login)
     ca.cmd_auth(cfg, _args(name="first", action="force"))
     assert ca.read_json(ca.account_file("first"))["claudeAiOauth"]["refreshToken"] == "tok-a-fresh"
+
+
+def _logs_in(monkeypatch, home: Path, uid: str, token: str, code: int = 0) -> None:
+    def login(args, **kw):
+        assert args[-2:] == ["auth", "login"] and ca.live_account() is None
+        if not code:
+            _login(home, uid, token)
+        return subprocess.CompletedProcess(args, code)
+    monkeypatch.setattr(ca.subprocess, "run", login)
+
+
+def test_reauth_logs_in_again_as_the_account_in_use(auth_home: Path, monkeypatch, capsys) -> None:
+    a = _agent(auth_home, "reviewer")
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")                    # live
+    _logs_in(monkeypatch, auth_home, "uuid-a", "tok-a-fresh")
+    monkeypatch.setattr(ca, "load_config", lambda: _cfg(auth_home))
+    ca.main(["reauth"])
+    out = capsys.readouterr().out
+    assert "the account in use is first" in out and "logged in and saved as first" in out
+    assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-a-fresh"
+    assert ca.saved_accounts()["first"]["claudeAiOauth"]["refreshToken"] == "tok-a-fresh"
+    assert ca.saved_accounts()["second"]["claudeAiOauth"]["refreshToken"] == "tok-second"
+    assert not ca.read_json(a.json_path).get("stopped")
+
+
+def test_reauth_refuses_a_login_as_another_account(auth_home: Path, monkeypatch) -> None:
+    a = _agent(auth_home, "reviewer")
+    _saved(auth_home, "me@example.com", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")                    # live
+    _logs_in(monkeypatch, auth_home, "uuid-b", "tok-b-fresh")
+    with pytest.raises(SystemExit, match="that login is me@example.com, not first"):
+        ca.cmd_reauth(_cfg(auth_home), _args())
+    assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-first"
+    assert ca._uuid(ca.saved_accounts()["first"]) == "uuid-a"
+    assert not ca.read_json(a.json_path).get("stopped")
+
+
+def test_reauth_when_the_login_itself_is_gone(auth_home: Path, monkeypatch, capsys) -> None:
+    cfg = _cfg(auth_home)
+    a = _agent(auth_home, "reviewer")
+    _saved(auth_home, "first", "uuid-a")
+    cred_p = ca._live_files()[1]
+    cred_p.write_text("{}")
+    _logs_in(monkeypatch, auth_home, "uuid-b", "tok-b")     # as somebody else
+    with pytest.raises(SystemExit, match="not first"):
+        ca.cmd_reauth(cfg, _args())
+    assert ca.live_account() is None                        # not left in use
+    assert ca.read_json(a.json_path)["stopped"]
+    assert "`claude-agents auth first force` logs in" in capsys.readouterr().err
+    with pytest.raises(SystemExit, match="no account is in use"):
+        ca.cmd_reauth(cfg, _args())
+    _login(auth_home, "uuid-a", "x")
+    cred_p.write_text("{}")
+    _logs_in(monkeypatch, auth_home, "uuid-a", "tok-a-fresh")
+    ca.cmd_reauth(cfg, _args())
+    assert ca.saved_accounts()["first"]["claudeAiOauth"]["refreshToken"] == "tok-a-fresh"
+
+
+def test_reauth_names_an_account_that_was_never_saved(auth_home: Path, monkeypatch) -> None:
+    _login(auth_home, "uuid-a", "tok-a")
+    _logs_in(monkeypatch, auth_home, "uuid-a", "tok-a-fresh")
+    ca.cmd_reauth(_cfg(auth_home), _args())
+    assert list(ca.saved_accounts()) == ["uuid-a@example.com"]
 
 
 class _Panes:
@@ -3476,10 +3585,10 @@ def test_auth_says_until_when_the_sign_in_lasts(auth_home: Path, capsys) -> None
     a = _agent(auth_home, "reviewer")
     a.update(account="uuid-b")
     ca.cmd_auth(cfg, _args(name="first"))
-    assert "force" not in capsys.readouterr().out
+    assert "reauth" not in capsys.readouterr().out
     ca.cmd_auth(cfg, _args(name="second"))
     out = capsys.readouterr().out
-    assert "in 6 days; `claude-agents auth second force` renews it" in out
+    assert "in 6 days; `claude-agents reauth` renews it" in out
 
 
 def test_auth_with_the_account_in_use_stops_nothing(auth_home: Path, monkeypatch, capsys) -> None:
@@ -3496,7 +3605,7 @@ def test_auth_with_the_account_in_use_stops_nothing(auth_home: Path, monkeypatch
     assert ca.read_json(ca.account_file("first")) == ca.live_account()  # saved again
     out = capsys.readouterr().out
     assert stopped == [] and "already in use, by every agent; nothing stopped" in out
-    assert "claude-agents auth first force" in out and "in 6 days" in out
+    assert "claude-agents reauth" in out and "in 6 days" in out
     # An agent held under another account is what that command is for.
     a.update(account="uuid-gone", account_org="org")
     ca.cmd_auth(cfg, _args(name="first"))

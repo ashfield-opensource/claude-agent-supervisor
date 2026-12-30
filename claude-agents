@@ -42,6 +42,7 @@ Commands take an agent's name, its session ID, or an unambiguous ID prefix::
                                             the Claude account in use; switch to NAME,
                                             or log in by hand and save it as NAME;
                                             then check every agent comes back
+    claude-agents reauth                    log in again by hand as the account in use
 
 With AGENTS_ACCOUNTS, the supervisor also alerts when the live account's
 usage nears its limit, naming the saved accounts to switch to with `auth`
@@ -1121,21 +1122,19 @@ class Supervisor:
             log(f"{agent.name}: last ran under {was}, the live account is {now}; "
                 f"not started ({moves})")
             if self.cfg.alert_cmd:
+                was, now, _ = self._account_moved(agent, account, alert_account_name)
                 send_alert(self.cfg, agent, "account-moved",
                            f"{agent.name} on {self.cfg.host} last ran under {was}, and the "
                            f"live account is {now}; {until}")
         return False
 
-    def _account_moved(self, agent: Agent, account: str) -> tuple[str, str, str]:
+    def _account_moved(self, agent: Agent, account: str,
+                       name: typing.Callable | None = None) -> tuple[str, str, str]:
         """For a message about an agent whose recorded account isn't the live
-        ``account``: the two accounts' names, and the command that moves it."""
-        recorded = agent.meta["account"]
-        was, now = account_name(recorded), account_name(account)
-        saved = {_uuid(a) for a in saved_accounts().values()}
-        if recorded not in saved:
-            was += f" ({_short_id(recorded)})"
-        if account not in saved:
-            now += f" ({_short_id(account)})"
+        ``account``: what ``name`` (default `account_name`) calls the two,
+        and the command that moves it."""
+        name = name or account_name
+        was, now = name(agent.meta["account"]), name(account)
         if old_login(agent, saved_accounts()) is None:
             return was, now, ("`claude-agents auth NAME adopt` moves it (that account was never "
                               "saved here: see \"An account that was never saved\" in the README)")
@@ -1357,13 +1356,15 @@ class Supervisor:
         if account and recorded and account != recorded:
             if agent.sid not in self.rc_account:
                 self.rc_account.add(agent.sid)
-                was, now_in, moves = self._account_moved(agent, account)
-                what = (f"runs under {was}, and the live account is now {now_in}; its Remote "
-                        f"Control is down and stays down until {moves}")
-                log(f"{agent.name}: {what}")
+
+                def what(name) -> str:
+                    was, now_in, moves = self._account_moved(agent, account, name)
+                    return (f"runs under {was}, and the live account is now {now_in}; its Remote "
+                            f"Control is down and stays down until {moves}")
+                log(f"{agent.name}: {what(account_name)}")
                 if self.cfg.alert_cmd:
                     send_alert(self.cfg, agent, "account-moved",
-                               f"{agent.name} on {self.cfg.host} {what}")
+                               f"{agent.name} on {self.cfg.host} {what(alert_account_name)}")
             return
         self.rc_account.discard(agent.sid)
         self.rc_seen.pop(agent.sid, None)
@@ -1597,6 +1598,8 @@ def cmd_list(cfg: Config, _args) -> None:
             link = links[-1] if links else ""
         where = f"{a.worktree} -> {a.real}" if a.worktree.is_symlink() else str(a.real)
         print(f"{a.name:20} {status:12} {a.sid}  {link}\n{'':20} {where}")
+    if uid := live_uuid():
+        print(f"account in use: {account_name(uid)}")
     if end := login_end(live_login()):
         print(f"the sign-in in use {_end_text(end, time.time())}")
     last = read_json(state_dir() / LAST_SWITCH_FILE)
@@ -1941,11 +1944,17 @@ def live_org(uid: str) -> str | None:
 
 
 def account_name(uid: str | None) -> str:
-    """A saved account's name for an ID, for logs and alerts; never an email."""
+    """What to call the account with an ID: the name it is saved under, else
+    the start of its ID. For the screen and the host's own log; an alert
+    leaves the host, so it uses `alert_account_name`."""
     name = next((n for n, a in saved_accounts().items() if uid and _uuid(a) == uid), None)
-    if name and "@" not in name:
-        return name
-    return "a saved account" if name else "an unsaved account"
+    return name or "an unsaved account" + (f" ({_short_id(uid)})" if uid else "")
+
+
+def alert_account_name(uid: str | None) -> str:
+    """`account_name` for an alert: never a login email."""
+    name = account_name(uid)
+    return "a saved account" if "@" in name else name
 
 
 def _short_id(uid: str) -> str:
@@ -2026,19 +2035,24 @@ def move_agents(agents: list, new_name: str, adopt=()) -> list[str]:
     return left
 
 
+def name_to_save(acct: dict, fallback: str | None = None) -> str:
+    """The name an account (its oauthAccount part) is saved under: the one
+    its ID has already, else ``fallback``, else its login email (lowercased,
+    if it is a valid name), else "account-" and the ID's first 8 characters."""
+    uid = str(acct.get("accountUuid", ""))
+    name = next((n for n, a in saved_accounts().items() if uid and _uuid(a) == uid), None)
+    email = str(acct.get("emailAddress") or "").lower()
+    return (name or fallback or (email if ACCOUNT_RE.fullmatch(email) else None)
+            or "account-" + _short_id(uid))
+
+
 def save_live(fallback: str | None = None) -> str | None:
-    """Save the live account under the saved name with its account ID, else
-    ``fallback``, else its login email (lowercased, if it is a valid name),
-    else "account-" and the ID's first 8 characters. Returns the name, or
+    """Save the live account under its `name_to_save`. Returns the name, or
     None when not logged in."""
     live = live_account()
     if live is None:
         return None
-    uid = _uuid(live)
-    name = next((n for n, a in saved_accounts().items() if uid and _uuid(a) == uid), None)
-    email = str(live["oauthAccount"].get("emailAddress") or "").lower()
-    name = (name or fallback or (email if ACCOUNT_RE.fullmatch(email) else None)
-            or "account-" + _short_id(uid))
+    name = name_to_save(live["oauthAccount"], fallback)
     _write_600(account_file(name), live)
     return name
 
@@ -2102,6 +2116,18 @@ def cmd_auth(cfg: Config, args) -> None:
                  + ", ".join(failed))
 
 
+def cmd_reauth(cfg: Config, args) -> None:
+    """`reauth`: log in again as the account in use, whichever it is. Its ID
+    is read from ~/.claude.json, which still has it when the login itself is
+    gone from the other file."""
+    uid = live_uuid()
+    if uid is None:
+        sys.exit("claude-agents: no account is in use; `claude-agents auth NAME` logs in as NAME")
+    name = name_to_save(read_json(_live_files()[0])["oauthAccount"])
+    print(f"the account in use is {name}; log in as it again")
+    cmd_auth(cfg, argparse.Namespace(name=name, action="reauth", uid=uid))
+
+
 def _nothing_to_switch(name: str, agents: list[Agent]) -> bool:
     """Whether saved account ``name`` is in use and every agent already runs
     under it, so that a switch to it would only restart them all."""
@@ -2111,13 +2137,13 @@ def _nothing_to_switch(name: str, agents: list[Agent]) -> bool:
                 and all(a.meta.get("account") == uid for a in agents))
 
 
-def _say_end(name: str) -> None:
+def _say_end() -> None:
     """After a switch, until when the sign-in now in use lasts: a saved
     account brings its old end back with it."""
     if end := login_end(live_login()):
         now = time.time()
         print(f"its sign-in {_end_text(end, now)}"
-              + (f"; `claude-agents auth {name} force` renews it"
+              + ("; `claude-agents reauth` renews it"
                  if end - now < LOGIN_SHORT_S else ""))
 
 
@@ -2150,7 +2176,7 @@ def _auth(cfg: Config, args) -> list | None:
         print(f"{name} is already in use, by every agent; nothing stopped, nothing changed")
         if end:
             print(f"its sign-in {_end_text(end, time.time())}")
-        print(f"to renew its sign-in: `claude-agents auth {name} force`")
+        print("to renew its sign-in: `claude-agents reauth`")
         return None
     agents_ok, cleared, prev = True, False, None
     mark_switching(True)
@@ -2162,13 +2188,13 @@ def _auth(cfg: Config, args) -> list | None:
             sys.exit(f"claude-agents: refusing: {len(pids)} other claude process(es) still run "
                      f"({' '.join(map(str, pids))}); nothing changed")
         saved = saved_accounts()
-        if name in saved and action != "force":
+        if name in saved and action not in ("force", "reauth"):
             if save_live() == name:
                 print(f"{name} is already in use")
             else:
                 put_live(saved[name])
                 print(f"switched to {name}")
-            _say_end(name)
+            _say_end()
             _move_all(cfg, name, adopt)
             return agents
         prev = save_live()
@@ -2180,6 +2206,12 @@ def _auth(cfg: Config, args) -> list | None:
             sys.exit(f"claude-agents: `claude auth login` failed; nothing saved as {name}")
         if (live := live_account()) is None:
             sys.exit(f"claude-agents: no login found afterwards; nothing saved as {name}")
+        if action == "reauth" and _uuid(live) != args.uid:
+            # Easily done: the browser is signed in as somebody else. Its
+            # login mustn't be saved under this account's name.
+            clear_live()
+            sys.exit(f"claude-agents: that login is {account_name(_uuid(live))}, not {name}; "
+                     "nothing saved")
         # With force on the account in use, logging in as it again is the point.
         if prev and prev != name and _uuid(live) == _uuid(saved_accounts().get(prev, {})):
             _write_600(account_file(prev), live)
@@ -2188,7 +2220,7 @@ def _auth(cfg: Config, args) -> list | None:
         _write_600(account_file(name), live)
         cleared = False
         print(f"logged in and saved as {name}")
-        _say_end(name)
+        _say_end()
         _move_all(cfg, name, adopt)
     finally:
         # However it ended (Ctrl-C included), never resume the agents logged
@@ -2200,7 +2232,8 @@ def _auth(cfg: Config, args) -> list | None:
             else:
                 agents_ok = False
                 print("claude-agents: nobody is logged in, so the agents stay stopped "
-                      "(`claude-agents start NAME` for each)", file=sys.stderr)
+                      f"(`claude-agents auth {name} force` logs in, then "
+                      "`claude-agents start NAME` for each)", file=sys.stderr)
         if agents_ok:
             for a in agents:
                 a.update(stopped=None)
@@ -2710,7 +2743,8 @@ def _auth_delete(cfg: Config, name: str) -> None:
 # loginExpiresAt). Agents may go on for some hours past it, until the access
 # token (expiresAt) lapses too, and then all stop at once. So the supervisor
 # says it ahead, LOGIN_STAGES before the end. Nothing from the file but these
-# two times is ever logged or alerted, and never which account it is.
+# two times is ever logged or alerted. The log says which account it is; the
+# alert doesn't.
 
 LOGIN_STAGES = (7 * 86400.0, 2 * 86400.0, 0.0)
 LOGIN_SHORT_S = 14 * 86400.0  # a sign-in with less left than this after a switch: say how to renew
@@ -2792,12 +2826,11 @@ class LoginWatch:
                        if stage < len(LOGIN_STAGES) else
                        "Every agent here stops within hours, if it hasn't already")
                     + "; only a person can renew it, at a terminal on this host: "
-                    "`claude-agents auth NAME force`, NAME being the account in use "
-                    "(`claude-agents auth` shows it).")
+                    "`claude-agents reauth`.")
             if self.cfg.alert_cmd and not send_alert(self.cfg, None, SIGN_IN, text):
                 self.not_before = now + LOGIN_RETRY_S
                 return
-            log(f"the sign-in in use {_end_text(end, now)}"
+            log(f"the sign-in in use, {account_name(uid)}, {_end_text(end, now)}"
                 + ("; alert sent" if self.cfg.alert_cmd else ""))
         try:
             state_dir().mkdir(parents=True, exist_ok=True)
@@ -3396,6 +3429,7 @@ def main(argv: list[str] | None = None) -> None:
                    help="seconds to wait before stopping, when adopting the session running us")
     p.add_argument("--wait", type=float, default=60.0,
                    help="seconds to wait for the supervisor to start it (0: don't)")
+    sub.add_parser("reauth")
     p = sub.add_parser("auth")
     p.add_argument("name", nargs="?")
     p.add_argument("action", nargs="?", choices=("force", "adopt", "delete"),
@@ -3409,7 +3443,8 @@ def main(argv: list[str] | None = None) -> None:
     else:
         {"list": cmd_list, "attach": cmd_attach, "new": cmd_new, "fork": cmd_fork,
          "rename": cmd_rename, "restart": cmd_restart, "recover": cmd_recover, "stop": cmd_stop, "start": cmd_start,
-         "retire": cmd_retire, "revive": cmd_revive, "adopt": cmd_adopt, "auth": cmd_auth}[args.cmd](cfg, args)
+         "retire": cmd_retire, "revive": cmd_revive, "adopt": cmd_adopt, "auth": cmd_auth,
+         "reauth": cmd_reauth}[args.cmd](cfg, args)
 
 
 if __name__ == "__main__":

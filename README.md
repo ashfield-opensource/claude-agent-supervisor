@@ -91,6 +91,7 @@ claude-agents auth [NAME [force|adopt|delete]]  the Claude account in use; switc
                                             force: log in afresh; delete: forget NAME;
                                             adopt: also move agents whose last account
                                             was never saved
+claude-agents reauth                        log in again as the account in use
 ```
 
 In tmux, each agent is a session named by its session ID, with its one
@@ -230,10 +231,11 @@ person can make a new one. The supervisor reads the end of the one in use
 from Claude Code's own file and runs the command (`$ALERT_EVENT` `sign-in`,
 `$ALERT_AGENT` empty) 7 days before it, 2 days before it and when it has
 come: `HOST: the Claude sign-in in use ends 2027-01-13 13:27Z, in 6 days. …`.
-It never says which account. `claude-agents list` shows the same end, and
+The alert never says which account; the host's log does. `claude-agents
+list` shows the account in use and the same end, and
 `claude-agents auth` that of each saved account too: a saved account brings
-its old end back when you switch to it. `claude-agents auth NAME force`
-renews one. With a Claude Code that doesn't record the end, nothing is
+its old end back when you switch to it. `claude-agents reauth` renews the
+one in use, `claude-agents auth NAME force` another. With a Claude Code that doesn't record the end, nothing is
 said but one line in the log. Once the sign-in has run out, or while a session shows
 a signed-out notice, the supervisor types `/remote-control` into it only every
 30 minutes: it can't connect then.
@@ -321,6 +323,11 @@ unencrypted. Encrypt the volume that holds `/home`.
 
 `claude-agents auth NAME force` logs in afresh as NAME, ignoring its saved
 login (and replacing it), even when NAME is the account in use.
+`claude-agents reauth` does that for the account in use, so you needn't know
+which it is; it also works when Claude Code has dropped the login. A login as
+any other account (the browser was signed in as it) is refused, nothing is
+saved, and the login from before is put back if there was one. The agents
+stop for as long as it takes, as in a switch.
 Without `force`, naming the account in use renews nothing, so when every agent
 already runs under it `auth` says so and stops none of them.
 `claude-agents auth NAME delete` deletes NAME's saved login, switching
@@ -340,7 +347,8 @@ agents, and only to a saved account: it records the new account for
 each and writes Claude Code's own approval of that one move
 (`approvedAccountMoves` in `~/.claude.json`), so the agents resume with no
 dialog. The log and the alert name an account that isn't saved by the start
-of its ID. While the live account isn't an agent's own, the supervisor also
+of its ID. A saved one is named in the log and on the screen as it is saved,
+login emails included; an alert says "a saved account" for such a name. While the live account isn't an agent's own, the supervisor also
 doesn't type `/remote-control` into it if its Remote Control drops: Claude
 Code would carry it on as a copy under the live account, with a new ID. It
 says so once (`account-moved`), and `auth` moves the agent. An
