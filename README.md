@@ -393,7 +393,9 @@ of its record but the ID, plus `copied_from`. The old record goes to
 also starts remote control. The agent's line in the report says it carries
 on as a copy, and so under a new XMPP address, and with `$AGENTS_ALERT_CMD`
 an alert (`session-copied`) names the old and new session IDs, since that
-address is how its peers reach it. The new record is written before the
+address is how its peers reach it. Rules of its own
+(`AGENTS_AGENT_SETTINGS`) are listed by session ID, so the copy runs without
+them until the list has the new ID; the alert says so. The new record is written before the
 old one leaves, and a step that fails is undone, so the name always has an
 agent (the old one, stopped, if the move didn't finish). A dialog with neither choice
 stops the agent and leaves it for a person. Each agent that comes back at work with "/remote-control is
@@ -423,8 +425,8 @@ time (an account it saw at the mark while in use, until its window resets;
 an hour if the read gave no reset time; kept in the state directory's
 `accounts.json`), not saved, or unknown until in use (only the live
 account's usage can be read). A person then picks one and switches with
-`claude-agents auth NAME`. **It never switches by itself**: which account
-comes next matters, so that is the owner's choice for now. A window
+`claude-agents auth NAME`. **It switches by itself only with
+`AGENTS_ROTATE`** (below). A window
 at its mark counts as near until its percentage falls, however slowly the
 agents work meanwhile. It alerts again only after that, or for another account. It
 says `usage-unknown` once at the second failed read in a row (with
@@ -442,6 +444,47 @@ the names, a name that looks
 like a login email turns the alerts off at start, with a log line that
 doesn't print it: save the accounts under plain names (`claude-agents auth
 work-1`). Unset: no reads.
+
+**Changing the account by itself.** With `AGENTS_ROTATE` (saved account
+names, in order), the supervisor changes every agent to the next account
+once the one in use is at 100% of its weekly or its 5-hour window, also
+while usage credits could still pay for work. It runs `claude-agents auth
+NAME` as a process of its own: the same stop, save, swap, restart and check
+a person gets, with its output in the state directory's `rotate.log`.
+
+- **Which one:** the list's order, from the account in use onwards and
+  round at the end. List them by the time their week resets: a week comes
+  back every seven days, so that order lasts, and the next one is always the
+  one that resets first. It passes over an account that isn't saved, whose
+  sign-in has ended, or that it has seen used up, until that window resets.
+  It sees an account's usage only while it's in use, so one used up
+  elsewhere is found out after the change.
+- **When:** at once for the weekly window. For the 5-hour one too, unless it
+  resets within 30 minutes: then it waits for that. Never within
+  `AGENTS_ROTATE_MIN_MINUTES` (default 60) of any change, by hand or not.
+- **Not when a new sign-in is needed.** While an agent's screen asks for
+  one, or the sign-in in use has ended, it changes nothing: the alert
+  `sign-in` says that a person is needed, and `claude-agents reauth` signs
+  in. It never signs in itself. When the usage can't be read, it doesn't
+  act either, nor in the first 5 minutes after the supervisor's start, when
+  the screens may not show it yet.
+- **Never two changes at once.** `auth NAME`, `reauth` and `recover` refuse,
+  with nothing stopped, while another change runs, and so does the
+  supervisor's own.
+- **When a change fails** (`auth` exits non-zero, for instance because an
+  agent didn't come back), it alerts (`rotate-failed`) and does nothing more
+  until a person has run `auth NAME` or `reauth`.
+- **When no account is free,** it says so once (`rotate-none`), with the
+  time the next one is.
+
+Each change is alerted (`rotate`). These alerts name no account; the host's
+log names them, and says which were passed over and why. The list may hold
+login emails. A name that can't be an account's turns it off at start, with
+a log line. If the supervisor is stopped during a change, it lets the swap
+of the login finish first. Until a saved login has been shown to work after
+days unused, try it on one host only; `trials/switch-back.sh` tests that for
+some hours, in a scratch `HOME` on encrypted storage (it deletes the scratch
+`HOME`, both logins with it, when it ends). Unset: off.
 
 **Pushing the usage state.** With `AGENTS_USAGE_PUSH_URL` (an `https://`
 URL; any other turns it off with a log line), each usage read, every 5

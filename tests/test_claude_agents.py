@@ -1261,6 +1261,15 @@ def auth_home(home: Path, monkeypatch) -> Path:
     monkeypatch.setattr(ca, "other_claudes", lambda cfg: [])
     # No tmux here: the check after a switch has its own tests.
     monkeypatch.setattr(ca, "settle", lambda agents, **kw: ([], True))
+    # A person at a terminal, unless a test says otherwise.
+    monkeypatch.setattr(ca.sys, "stdin", argparse.Namespace(isatty=lambda: True))
+    # Never a real `claude auth login`: a test that logs in says what it gives.
+    run = subprocess.run
+
+    def no_login(args, **kw):
+        assert list(args[-2:]) != ["auth", "login"], "a real login"
+        return run(args, **kw)
+    monkeypatch.setattr(ca.subprocess, "run", no_login)
     return home
 
 
@@ -1663,6 +1672,13 @@ def test_reauth_names_an_account_that_was_never_saved(auth_home: Path, monkeypat
     _logs_in(monkeypatch, auth_home, "uuid-a", "tok-a-fresh")
     ca.cmd_reauth(_cfg(auth_home), _args())
     assert list(ca.saved_accounts()) == ["uuid-a@example.com"]
+    # Nor does it take anybody's login for one: with none left to save first.
+    ca.account_file("uuid-a@example.com").unlink()
+    ca._live_files()[1].write_text("{}")
+    _logs_in(monkeypatch, auth_home, "uuid-b", "tok-b")
+    with pytest.raises(SystemExit, match="not uuid-a@example.com"):
+        ca.cmd_reauth(_cfg(auth_home), _args())
+    assert ca.saved_accounts() == {}
 
 
 class _Panes:
@@ -3127,7 +3143,7 @@ def test_the_first_signed_out_agent_alerts_and_isnt_a_limit(home: Path, monkeypa
     monkeypatch.setattr(ca, "live_session", lambda pid: {})
     seen = []
     monkeypatch.setattr(sup.usage_watch, "check",
-                        lambda agents, at_limit=False: seen.append(at_limit))
+                        lambda agents, at_limit=False, sign_in=False: seen.append(at_limit))
     for name in ("_account_dialog", "_close_rc_panel", "_follow"):
         monkeypatch.setattr(sup, name, lambda *a, **k: False)
     sup.tick()
@@ -3163,7 +3179,7 @@ def test_the_tick_tracks_limits_and_tells_the_usage_push(home: Path, monkeypatch
     monkeypatch.setattr(ca, "live_session", lambda pid: {})
     seen = []
     monkeypatch.setattr(sup.usage_watch, "check",
-                        lambda agents, at_limit=False: seen.append(at_limit))
+                        lambda agents, at_limit=False, sign_in=False: seen.append(at_limit))
     for name in ("_account_dialog", "_close_rc_panel", "_follow"):
         monkeypatch.setattr(sup, name, lambda *a, **k: False)
     sup.tick()
@@ -3849,7 +3865,7 @@ def test_a_models_limit_is_the_hosts_only_when_nobody_can_go_on(home: Path,
     monkeypatch.setattr(ca, "live_session", lambda pid: {})
     seen = []
     monkeypatch.setattr(sup.usage_watch, "check",
-                        lambda agents, at_limit=False: seen.append(at_limit))
+                        lambda agents, at_limit=False, sign_in=False: seen.append(at_limit))
     for name in ("_account_dialog", "_close_rc_panel", "_follow"):
         monkeypatch.setattr(sup, name, lambda *a, **k: False)
 
@@ -3874,3 +3890,504 @@ def test_a_models_limit_is_the_hosts_only_when_nobody_can_go_on(home: Path,
     assert ("limit", "Builder on host1 is past its model-limit") in alerts.sent
     shown[agent.sid] = SPEND
     assert says() is True
+
+
+# --- changing the account by itself (#16) ----------------------------------------------
+
+
+@pytest.fixture
+def rotor(rot, monkeypatch):
+    """rot's three accounts (a live), changed through a, b and c, with
+    `start_switch` recorded instead of run: (watch, alerts, clock, usage,
+    names started, their processes)."""
+    started, procs = [], []
+
+    def start(name):
+        started.append(name)
+        procs.append(argparse.Namespace(code=None, poll=lambda p=len(procs): procs[p].code))
+        return procs[-1]
+    monkeypatch.setattr(ca, "start_switch", start)
+
+    def make(order=("a", "b", "c"), accounts=(), **kw):
+        r, alerts, clock, usage = rot(accounts=accounts, rotate=list(order), **kw)
+        clock.now = time.time()  # the times of switches are the wall clock's
+        return r, alerts, clock, usage, started, procs
+    return make
+
+
+def _switched_ago(seconds: float) -> None:
+    ca.mark_switched()
+    t = time.time() - seconds
+    os.utime(ca.state_dir() / ca.SWITCHED_FILE, (t, t))
+
+
+def _used_up(name: str, until: float, window: str = "seven_day") -> None:
+    st = ca.read_json(ca.state_dir() / ca.ROTATE_FILE)
+    st.setdefault("full", {})[f"uuid-{name}"] = [window, until]
+    ca.state_dir().mkdir(parents=True, exist_ok=True)
+    (ca.state_dir() / ca.ROTATE_FILE).write_text(json.dumps(st))
+
+
+FULL_WEEK = ((20.0, None), (100.0, None))
+
+
+def test_a_used_up_week_changes_to_the_next_account_at_once(rotor, capsys) -> None:
+    r, alerts, clock, usage, started, _ = rotor()
+    usage["windows"] = _w((99.0, None), (99.0, None))
+    _tick(r, clock)
+    assert started == []
+    usage["windows"] = _w((20.0, None), (100.0, clock.now + 900))  # resets soon: all the same
+    _tick(r, clock)
+    assert started == ["b"]
+    assert "a has used up its weekly window (all models); switching to b" in capsys.readouterr().out
+    [(event, text)] = alerts.sent
+    assert event == "rotate" and "used up its weekly window" in text
+
+
+def test_usage_credits_dont_keep_it_on_a_used_up_account(rotor) -> None:
+    r, _, clock, usage, started, _ = rotor()
+    usage["windows"] = _w(*FULL_WEEK) + [ca.Window(ca.CREDITS_WINDOW, 1.0, None, True)]
+    _tick(r, clock)
+    assert started == ["b"]
+
+
+def test_a_used_up_session_waits_if_it_resets_soon(rotor, capsys) -> None:
+    r, alerts, clock, usage, started, _ = rotor()
+    reset = clock.now + ca.USAGE_EVERY_S + 1800
+    usage["windows"] = _w((100.0, reset), (50.0, None))
+    _tick(r, clock)                                 # 30 minutes left
+    _tick(r, clock)
+    assert started == [] and alerts.sent == []
+    assert capsys.readouterr().out.count("so waiting for that") == 1
+    usage["windows"] = _w((100.0, clock.now + ca.USAGE_EVERY_S + 1801), (50.0, None))
+    _tick(r, clock)
+    assert started == ["b"]
+
+
+def test_both_windows_used_up_count_as_the_week(rotor) -> None:
+    r, _, clock, usage, started, _ = rotor()
+    week = clock.now + 3 * DAY
+    usage["windows"] = _w((100.0, clock.now + 600), (100.0, week))
+    _tick(r, clock)
+    assert started == ["b"]
+    assert r.rotation._load()["full"] == {"uuid-a": ["seven_day", week]}
+
+
+def test_a_nearly_full_week_doesnt_keep_a_used_up_session_out(rotor) -> None:
+    """Left because of its session, an account is free again after that."""
+    r, _, clock, usage, started, _ = rotor()
+    session = clock.now + 7200
+    usage["windows"] = _w((100.0, session), (95.0, clock.now + 3 * DAY))
+    _tick(r, clock)
+    assert r.rotation._load()["full"] == {"uuid-a": ["five_hour", session]}
+
+
+def test_it_keeps_the_lists_order_and_goes_round(rotor, capsys) -> None:
+    r, _, clock, usage, started, _ = rotor(order=("c", "x", "a", "b"))
+    _used_up("b", clock.now + 7200)
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    assert started == ["c"]
+    assert "switching to c; passed over: b (used up until " in capsys.readouterr().out
+
+
+def test_a_used_up_account_is_free_after_its_reset(rotor) -> None:
+    r, _, clock, usage, started, _ = rotor()
+    _used_up("b", clock.now + ca.USAGE_EVERY_S)
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    assert started == ["b"]
+
+
+def test_with_a_lapsed_token_too_an_account_is_free_after_its_reset(rotor) -> None:
+    r, _, clock, usage, started, _ = rotor(order=("a", "b"))
+    _used_up("a", clock.now + 3 * DAY)
+    _used_up("b", clock.now + ca.USAGE_EVERY_S + 1)
+    usage["windows"] = ca.TOKEN_EXPIRED
+    _tick(r, clock)
+    assert started == []
+    _tick(r, clock)
+    assert started == ["b"]
+
+
+def test_an_account_whose_sign_in_has_ended_is_passed_over(rotor, capsys) -> None:
+    r, _, clock, usage, started, _ = rotor(order=("x", "a", "b", "c"))
+    p = ca.account_file("b")
+    login = ca.read_json(p)
+    login["claudeAiOauth"]["refreshTokenExpiresAt"] = (clock.now - 60) * 1000
+    p.write_text(json.dumps(login))
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    assert started == ["c"] and "b (its sign-in ended" in capsys.readouterr().out
+
+
+def test_none_free_is_said_once_with_the_time(rotor, capsys) -> None:
+    r, alerts, clock, usage, started, _ = rotor(order=("a", "b", "c", "x"))
+    first = clock.now + 90000
+    _used_up("c", first + 5000)
+    _used_up("b", first)
+    usage["windows"] = _w((20.0, None), (100.0, clock.now + 3 * DAY))
+    for _ in range(3):
+        _tick(r, clock)
+    out = capsys.readouterr().out
+    assert started == [] and out.count("no account in AGENTS_ROTATE is free") == 1
+    assert "x (not saved)" in out
+    [(event, text)] = alerts.sent
+    assert event == "rotate-none" and f"before {ca._clock_text(first)}" in text
+
+
+def test_no_change_while_a_sign_in_is_needed(rotor, monkeypatch, capsys) -> None:
+    r, alerts, clock, usage, started, _ = rotor()
+    usage["windows"] = _w(*FULL_WEEK)
+    clock.now += ca.USAGE_EVERY_S
+    r.check([], sign_in=True)                       # an agent's screen asks for it
+    assert started == [] and "a new sign-in is needed first" in capsys.readouterr().out
+    monkeypatch.setattr(ca, "signed_out", lambda now=None: True)
+    _tick(r, clock)
+    assert started == [] and alerts.sent == []
+    monkeypatch.setattr(ca, "signed_out", lambda now=None: False)
+    _tick(r, clock)
+    assert started == ["b"]
+
+
+def test_the_tick_tells_the_usage_watch_of_a_sign_in_notice(home: Path, monkeypatch) -> None:
+    sup = ca.Supervisor(_cfg(home))
+    seen = []
+    monkeypatch.setattr(sup.usage_watch, "check", lambda agents, **kw: seen.append(kw["sign_in"]))
+    monkeypatch.setattr(sup, "_follow", lambda *a: None)
+    a = _agent(home, "reviewer")
+    monkeypatch.setattr(ca, "start", lambda *args: None)
+    sup.tick()
+    sup.limits[a.sid] = "usage-limit"
+    sup.tick()
+    sup.limits[a.sid] = ca.SIGN_IN
+    sup.tick()
+    assert seen == [None, None, True]               # too early to say there is none
+    sup.limits.clear()
+    sup.screens_since -= ca.SCREENS_S
+    sup.tick()
+    assert seen[-1] is False
+
+
+def test_no_change_until_the_screens_have_been_read(rotor) -> None:
+    r, _, clock, usage, started, _ = rotor()
+    usage["windows"] = _w(*FULL_WEEK)
+    clock.now += ca.USAGE_EVERY_S
+    r.check([], sign_in=None)
+    assert started == [] and "uuid-a" in r.rotation._load()["full"]
+    _tick(r, clock)
+    assert started == ["b"]
+
+
+@pytest.fixture
+def other_change(auth_home: Path):
+    """Another process that holds the change lock, until it is ended."""
+    ca.state_dir().mkdir(parents=True, exist_ok=True)
+    p = subprocess.Popen(
+        [sys.executable, "-c", "import fcntl, sys; f = open(sys.argv[1], 'w'); "
+         "fcntl.flock(f, fcntl.LOCK_EX); print(flush=True); sys.stdin.read()",
+         str(ca.state_dir() / ca.CHANGE_LOCK)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    p.stdout.readline()
+
+    def end() -> None:
+        p.kill()
+        p.communicate()
+    yield end
+    end()
+
+
+def test_a_change_during_another_is_refused_with_nothing_stopped(
+        auth_home: Path, monkeypatch, capsys, other_change) -> None:
+    _saved(auth_home, "b", "uuid-b")
+    _saved(auth_home, "a", "uuid-a")
+    cfg = _cfg(auth_home)
+    a = _agent(auth_home, "reviewer")
+    stopped = []
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: stopped.append(sids))
+    monkeypatch.setattr(ca, "pane", lambda sid: ca.Pane(False, 1, ""))
+    monkeypatch.setattr(ca, "screen", lambda sid: "x")
+    monkeypatch.setattr(ca, "account_dialog", lambda text: ["x"])
+    ca.mark_switching(True)                         # the other's
+    for change in (lambda: ca.cmd_auth(cfg, _args(name="b")), lambda: ca.cmd_reauth(cfg, _args()),
+                   lambda: ca.cmd_auth(cfg, _args(name="b", action="delete")),
+                   lambda: ca.cmd_recover(cfg, _args())):
+        with pytest.raises(SystemExit) as got:
+            change()
+        assert got.value.code == ca.EXIT_BUSY
+        assert "another change of the Claude account is under way" in capsys.readouterr().err
+    assert stopped == [] and _live_name() == "a" and "b" in ca.saved_accounts()
+    assert ca.switching_since() is not None and ca.switched_at() == 0
+    ca.cmd_auth(cfg, _args(name=None))              # a look is always possible
+    assert "in use: a" in capsys.readouterr().out
+    other_change()                                  # gone, however it ended
+    ca.cmd_auth(cfg, _args(name="b"))
+    assert _live_name() == "b" and not ca.read_json(a.json_path).get("stopped")
+
+
+def test_the_supervisors_change_gives_way_to_a_persons(rotor, capsys, other_change) -> None:
+    r, alerts, clock, usage, started, procs = rotor(rotate_min_s=0.0)
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    assert started == []                            # a person's is under way
+    other_change()
+    _tick(r, clock)
+    procs[0].code = ca.EXIT_BUSY                    # or began just before its own
+    capsys.readouterr()
+    usage["windows"] = _w((1.0, None), (1.0, None))
+    _tick(r, clock)
+    assert "a person's change was under way" in capsys.readouterr().out
+    assert not r.rotation.busy() and "failed" not in r.rotation._load()
+    assert [e for e, _ in alerts.sent] == ["rotate"]
+
+
+def test_a_failed_read_changes_nothing_and_a_lapsed_token_keeps_what_was_seen(rotor) -> None:
+    r, _, clock, usage, started, _ = rotor(rotate_min_s=3600.0)
+    _switched_ago(0)
+    usage["windows"] = _w((20.0, None), (100.0, clock.now + 3 * DAY))
+    _tick(r, clock)                                 # too soon after the last one
+    assert started == []
+    _switched_ago(3601)
+    usage["windows"] = None
+    _tick(r, clock)
+    assert started == []
+    clock.now += DAY                                # far past the hold of the last read
+    usage["windows"] = ca.TOKEN_EXPIRED
+    _tick(r, clock)
+    assert started == ["b"]
+
+
+def test_a_good_read_clears_what_was_seen(rotor) -> None:
+    r, _, clock, usage, started, _ = rotor()
+    _used_up("a", clock.now + 3 * DAY)              # its week was given back early
+    _tick(r, clock)
+    assert started == [] and r.rotation._load()["full"] == {}
+
+
+def test_it_waits_the_least_time_after_any_switch(rotor, capsys) -> None:
+    r, _, clock, usage, started, _ = rotor(rotate_min_s=3600.0)
+    ca.cmd_auth(r.cfg, _args(name="a"))             # a person's
+    assert time.time() - ca.switched_at() < 60
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    assert started == [] and "under 60 min ago" in capsys.readouterr().out
+    _switched_ago(3601)
+    _tick(r, clock)
+    assert started == ["b"]
+
+
+def test_one_change_at_a_time(rotor, capsys) -> None:
+    r, _, clock, usage, started, procs = rotor(rotate_min_s=0.0)
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    _tick(r, clock)
+    assert started == ["b"]                         # still running
+    procs[0].code = 0
+    _login(Path(os.environ["HOME"]), "uuid-b", "tok-b")
+    usage["windows"] = _w((1.0, None), (1.0, None))
+    _tick(r, clock)
+    assert started == ["b"] and "rotation: switched to b" in capsys.readouterr().out
+    assert not r.rotation.busy()
+
+
+def test_a_failed_change_stops_it_until_a_person_has_switched(rotor, capsys) -> None:
+    r, alerts, clock, usage, started, procs = rotor(rotate_min_s=0.0)
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    _switched_ago(1)                                # it swapped, but an agent didn't come back
+    procs[0].code = 1
+    _tick(r, clock)
+    _tick(r, clock)
+    assert started == ["b"]
+    assert [e for e, _ in alerts.sent] == ["rotate", "rotate-failed"]
+    assert "`auth` exited 1" in capsys.readouterr().out
+    again = ca.UsageWatch(r.cfg, read=r.read, clock=clock)  # a new supervisor
+    _tick(again, clock)
+    assert started == ["b"]
+    time.sleep(0.02)
+    ca.mark_switched()                              # a person's `auth` or `reauth`
+    _tick(again, clock)
+    assert started == ["b", "b"]
+
+
+@pytest.mark.parametrize("swapped", [True, False])
+def test_a_change_cut_off_by_a_restart(rotor, swapped: bool) -> None:
+    r, alerts, clock, usage, started, _ = rotor()
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    again = ca.UsageWatch(r.cfg, read=lambda: _w((1.0, None)), clock=clock)
+    held = ca._change_lock()
+    _tick(again, clock)
+    assert again.rotation.busy()                    # `auth` still runs
+    os.close(held)
+    if swapped:
+        ca.mark_switched()
+    _tick(again, clock)
+    assert not again.rotation.busy()
+    assert [e for e, _ in alerts.sent] == ["rotate"] + ([] if swapped else ["rotate-failed"])
+
+
+def test_stopping_the_supervisor_lets_the_swap_finish(rotor, monkeypatch) -> None:
+    r, _, clock, usage, started, procs = rotor()
+    slept = []
+
+    def sleep(s):
+        slept.append(s)
+        if len(slept) == 3:
+            ca.mark_switched()
+    monkeypatch.setattr(ca.time, "sleep", sleep)
+    r.rotation.finish_swap()                        # none under way
+    assert slept == []
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    r.rotation.finish_swap()
+    assert len(slept) == 3
+    monkeypatch.setattr(ca.time, "sleep", slept.append)
+    _switched_ago(3600)
+    t = [0.0]
+    monkeypatch.setattr(ca.time, "monotonic", lambda: t.__setitem__(0, t[0] + 1) or t[0])
+    r.rotation.finish_swap()                        # never longer than its limit
+    assert len(slept) < 3 + ca.FINISH_SWAP_S + 1
+    procs[0].code = 1
+    n = len(slept)
+    r.rotation.finish_swap()
+    assert len(slept) == n
+
+
+def test_the_supervisor_waits_for_the_swap_before_it_stops_the_agents(
+        home: Path, monkeypatch) -> None:
+    done = []
+    sup = ca.Supervisor(_cfg(home))
+    sup.stopping = True
+    monkeypatch.setattr(ca, "write_tmux_conf", lambda: None)
+    monkeypatch.setattr(ca.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(sup.usage_watch.rotation, "finish_swap", lambda: done.append("swap"))
+    monkeypatch.setattr(ca, "tmux_sessions", lambda: [])
+    monkeypatch.setattr(ca, "stop", lambda *sids, **kw: done.append("agents"))
+    monkeypatch.setattr(ca, "tmux", lambda *a: None)
+    sup.run()
+    assert done == ["swap", "agents"]
+
+
+def test_no_switch_by_hand_alert_during_a_change(rotor) -> None:
+    r, alerts, clock, usage, started, _ = rotor(accounts=("a", "b", "c"))
+    usage["windows"] = _w((95.0, None), (10.0, None))
+    _tick(r, clock)
+    assert "At 100% the supervisor changes to the next account by itself" in alerts.sent[0][1]
+    r.said.clear()
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    assert started == ["b"] and [e for e, _ in alerts.sent] == ["usage-high", "rotate"]
+
+
+def test_no_alert_of_a_change_carries_a_login_email(rotor, monkeypatch, capsys) -> None:
+    home = Path(os.environ["HOME"])
+    _saved(home, "two@example.com", "uuid-2")
+    _saved(home, "one@example.com", "uuid-1")       # live
+    r, alerts, clock, usage, started, procs = rotor(order=("one@example.com", "two@example.com"),
+                                                    rotate_min_s=0.0)
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    procs[0].code = 1
+    _tick(r, clock)
+    time.sleep(0.02)
+    ca.mark_switched()
+    _used_up("2", clock.now + DAY)
+    _tick(r, clock)
+    assert started == ["two@example.com"]
+    assert [e for e, _ in alerts.sent] == ["rotate", "rotate-failed", "rotate-none"]
+    assert "@" not in "".join(text for _, text in alerts.sent)
+    assert "one@example.com has used up" in capsys.readouterr().out
+
+
+def test_a_name_that_cant_be_an_accounts_turns_it_off(rotor, capsys) -> None:
+    r, _, clock, usage, started, _ = rotor(order=("a", "../b"))
+    assert r.cfg.rotate == [] and "not account names: ../b" in capsys.readouterr().out
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    assert started == []
+
+
+def test_a_weekly_reset_that_moves_is_logged(rotor, capsys) -> None:
+    r, _, clock, usage, _, _ = rotor()
+    reset = clock.now + DAY
+    for at in (reset, reset + 7 * DAY, reset + 14 * DAY + 60):
+        usage["windows"] = _w((1.0, None), (1.0, at))
+        _tick(r, clock)
+    assert "weekly reset" not in capsys.readouterr().out
+    usage["windows"] = _w((1.0, None), (1.0, reset + 16 * DAY))
+    _tick(r, clock)
+    assert "the weekly reset of a moved from" in capsys.readouterr().out
+
+
+def test_a_broken_rotation_file_is_as_none(rotor) -> None:
+    r, _, clock, usage, started, _ = rotor()
+    (ca.state_dir()).mkdir(parents=True, exist_ok=True)
+    (ca.state_dir() / ca.ROTATE_FILE).write_text(json.dumps(
+        {"full": {"uuid-b": "x", "uuid-c": ["other", 9e9], "uuid-a": ["other", 9e9]}, "week": [1], "pending": "x"}))
+    assert r.rotation._load() == {"full": {}, "week": {}}
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    assert started == ["b"]
+
+
+def test_a_switch_that_cannot_start_counts_as_failed(rotor, monkeypatch) -> None:
+    r, alerts, clock, usage, _, _ = rotor()
+    monkeypatch.setattr(ca, "start_switch", lambda name: (_ for _ in ()).throw(OSError("no")))
+    usage["windows"] = _w(*FULL_WEEK)
+    _tick(r, clock)
+    _tick(r, clock)
+    assert [e for e, _ in alerts.sent] == ["rotate-failed"]
+
+
+def test_rotation_settings_load_from_the_config(tmp_path: Path) -> None:
+    conf = tmp_path / "config.env"
+    conf.write_text("AGENTS_ROTATE=W-1, me@Example.com\nAGENTS_ROTATE_MIN_MINUTES=90\n")
+    cfg = ca.load_config(conf)
+    assert cfg.rotate == ["w-1", "me@example.com"] and cfg.rotate_min_s == 5400.0
+    conf.write_text("AGENTS_ROTATE_MIN_MINUTES=soon\n")
+    cfg = ca.load_config(conf)
+    assert cfg.rotate == [] and cfg.rotate_min_s == 3600.0
+
+
+def test_start_switch_runs_auth_apart(auth_home: Path, monkeypatch) -> None:
+    seen = {}
+    monkeypatch.setattr(ca.subprocess, "Popen", lambda argv, **kw: seen.update(argv=argv, **kw))
+    ca.start_switch("b")
+    assert seen["argv"][-2:] == ["auth", "b"] and seen["start_new_session"] is True
+    assert seen["stdin"] == ca.subprocess.DEVNULL
+
+
+def test_auth_without_a_terminal_swaps_a_saved_login_but_never_logs_in(
+        auth_home: Path, monkeypatch) -> None:
+    _saved(auth_home, "b", "uuid-b")
+    _saved(auth_home, "a", "uuid-a")
+    monkeypatch.setattr(ca.sys, "stdin", argparse.Namespace(isatty=lambda: False))
+    stopped = []
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: stopped.append(sids))
+    for kw in ({"name": "new"}, {"name": "a", "action": "force"}):
+        with pytest.raises(SystemExit, match="needs a terminal"):
+            ca.cmd_auth(_cfg(auth_home), _args(**kw))
+    with pytest.raises(SystemExit, match="needs a terminal"):
+        ca.cmd_reauth(_cfg(auth_home), _args())
+    assert stopped == [] and _live_name() == "a" and ca.switched_at() == 0
+    ca.cmd_auth(_cfg(auth_home), _args(name="b"))
+    assert _live_name() == "b" and ca.switched_at() > 0
+
+
+@pytest.mark.parametrize("ruled", [True, False])
+def test_the_copy_alert_says_when_its_own_rules_are_lost(auth_home: Path, monkeypatch,
+                                                         ruled: bool) -> None:
+    _saved(auth_home, "b", "uuid-b")
+    _saved(auth_home, "a", "uuid-a")
+    a = _agent(auth_home, "reviewer")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+
+    def settle(agents, copied, kinds, **kw):
+        copied.append((agents[0], "old-id"))
+        return [], True
+    monkeypatch.setattr(ca, "settle", settle)
+    ca.cmd_auth(_cfg(auth_home, alert_cmd="true",
+                     agent_settings={"old-id": Path("x")} if ruled else {}), _args(name="b"))
+    [text] = [t for e, t in alerts.sent if e == "session-copied"]
+    assert ("AGENTS_AGENT_SETTINGS" in text) is ruled

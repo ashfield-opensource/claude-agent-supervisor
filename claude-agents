@@ -46,7 +46,8 @@ Commands take an agent's name, its session ID, or an unambiguous ID prefix::
 
 With AGENTS_ACCOUNTS, the supervisor also alerts when the live account's
 usage nears its limit, naming the saved accounts to switch to with `auth`
-(see README.md). It doesn't switch by itself.
+(see README.md). With AGENTS_ROTATE it switches by itself, to the next account
+on that list, when the live one is used up.
 
 Settings: ~/.config/claude-agents/config.env (see config.example.env).
 """
@@ -54,7 +55,9 @@ Settings: ~/.config/claude-agents/config.env (see config.example.env).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -138,6 +141,10 @@ class Config:
     push_url: str = ""
     # AGENTS_USAGE_PUSH_TOKEN_FILE: the push's bearer token (64 hex, mode 600).
     push_token_file: Path = Path("~/.config/claude-agents/usage-push.token")
+    # AGENTS_ROTATE: saved accounts to switch through when one is used up, in order; [] is off.
+    rotate: list[str] = field(default_factory=list)
+    # AGENTS_ROTATE_MIN_MINUTES: the least time between any switch and the next by itself.
+    rotate_min_s: float = 3600.0
     # AGENTS_AGENT_SETTINGS: auto-mode rules of one agent's own, session ID -> file.
     agent_settings: dict[str, Path] = field(default_factory=dict)
 
@@ -157,6 +164,19 @@ def _alert_at(text: str) -> float:
     if got is None or not 0 < got <= 100:
         log(f"AGENTS_USAGE_ALERT_AT={text!r} isn't a percentage; using 90")
         return 90.0
+    return got
+
+
+def _minutes_setting(text: str) -> float:
+    """AGENTS_ROTATE_MIN_MINUTES; a value that isn't a number of minutes is
+    logged and 60 used, so it never stops the supervisor."""
+    try:
+        got = float(text)
+    except ValueError:
+        got = -1.0
+    if not 0 <= got <= 7 * 24 * 60:
+        log(f"AGENTS_ROTATE_MIN_MINUTES={text!r} isn't a number of minutes; using 60")
+        return 60.0
     return got
 
 
@@ -213,6 +233,8 @@ def load_config(path: Path | None = None) -> Config:
         push_url=own.get("AGENTS_USAGE_PUSH_URL", "").strip(),
         push_token_file=Path(own.get("AGENTS_USAGE_PUSH_TOKEN_FILE", "")
                              or _home() / ".config/claude-agents/usage-push.token").expanduser(),
+        rotate=[a.lower() for a in own.get("AGENTS_ROTATE", "").replace(",", " ").split()],
+        rotate_min_s=60 * _minutes_setting(own.get("AGENTS_ROTATE_MIN_MINUTES", "60")),
         agent_settings=_agent_settings(own.get("AGENTS_AGENT_SETTINGS", "")),
     )
 
@@ -1033,6 +1055,7 @@ class Supervisor:
         self.limits_said: dict[str, str | None] = {}  # what the last limit alert said
         self.stopping = False
         self.usage_watch = UsageWatch(cfg)
+        self.screens_since: float | None = None  # when every screen was first looked at
         self.login_watch = LoginWatch(cfg)
 
     def tick(self) -> None:
@@ -1060,7 +1083,8 @@ class Supervisor:
         for sid in [s for s in self.busy_since if s not in agents]:
             self.busy_since.pop(sid)
         self.usage_watch.check(list(agents.values()),
-                               at_limit=self._host_at_limit())
+                               at_limit=self._host_at_limit(),
+                               sign_in=self._sign_in_needed(now))
         self.login_watch.check()
         for sid, agent in agents.items():
             p = pane(sid)
@@ -1100,6 +1124,17 @@ class Supervisor:
             except (RuntimeError, OSError) as exc:
                 log(f"{agent.name}: could not start: {exc}")
                 self.not_before[sid] = now + 60
+        if self.screens_since is None:
+            self.screens_since = now
+
+    def _sign_in_needed(self, now: float) -> bool | None:
+        """Whether a screen asks for a new sign-in; None until SCREENS_S after
+        this supervisor first looked at them all, as an agent it has just
+        started takes a while to show that."""
+        if SIGN_IN in self.limits.values():
+            return True
+        known = self.screens_since is not None and now - self.screens_since >= SCREENS_S
+        return False if known else None
 
     def _account_ok(self, agent: Agent, account: str | None) -> bool:
         """Whether the agent may start under the live account. Each agent
@@ -1390,6 +1425,7 @@ class Supervisor:
             end = time.monotonic() + self.cfg.poll
             while not self.stopping and time.monotonic() < end:
                 time.sleep(0.2)
+        self.usage_watch.rotation.finish_swap()
         log("stopping every agent")
         stop(*tmux_sessions())
         tmux("kill-server")
@@ -1700,12 +1736,13 @@ def cmd_recover(cfg: Config, _args) -> None:
     if not stuck:
         print("recover: no agent is at the account dialog")
         return
-    try:
-        mark_switching(True)  # so the supervisor doesn't stop them meanwhile
-        kinds: list = []
-        _lines, ok = settle(stuck, kinds=kinds)
-    finally:
-        mark_switching(False)
+    with one_change():
+        try:
+            mark_switching(True)  # so the supervisor doesn't stop them meanwhile
+            kinds: list = []
+            _lines, ok = settle(stuck, kinds=kinds)
+        finally:
+            mark_switching(False)
     report_switch(cfg, kinds, ok, what="recover")
     for n, k in kinds:
         print(f"{n}: {k}")
@@ -2087,10 +2124,21 @@ def other_claudes(cfg: Config) -> list[int]:
 
 
 def cmd_auth(cfg: Config, args) -> None:
-    """`auth`: list, switch, force or delete; after a switch, check that
-    every agent it stopped comes back, and report (exit 1 if any didn't)."""
+    """`auth`: list, switch, force or delete."""
+    if args.name is None:
+        _auth(cfg, args)
+        return
+    with one_change():
+        _change(cfg, args)
+
+
+def _change(cfg: Config, args) -> None:
+    """Make the change ``args`` asks for; after a switch, check that every
+    agent it stopped comes back, and report (exit 1 if any didn't)."""
     try:
         resumed = _auth(cfg, args)
+        if resumed is not None:  # switched, or logged in afresh
+            mark_switched()
         if not resumed:
             return
         mark_switching(True)  # afresh: a login by hand may have taken a while
@@ -2106,7 +2154,10 @@ def cmd_auth(cfg: Config, args) -> None:
             send_alert(cfg, b, "session-copied",
                        f"{b.name} on {cfg.host} carries on as a copy of its session after "
                        f"`claude-agents auth`: session {old} is now {b.sid}, so its XMPP "
-                       "address has changed with it")
+                       "address has changed with it"
+                       + ("; its own auto-mode rules (AGENTS_AGENT_SETTINGS) are listed under "
+                          "the old ID, so it runs without them until the list has the new one"
+                          if old in cfg.agent_settings else ""))
     print("after the switch:")
     for line in lines:
         print("  " + line)
@@ -2120,12 +2171,14 @@ def cmd_reauth(cfg: Config, args) -> None:
     """`reauth`: log in again as the account in use, whichever it is. Its ID
     is read from ~/.claude.json, which still has it when the login itself is
     gone from the other file."""
-    uid = live_uuid()
-    if uid is None:
-        sys.exit("claude-agents: no account is in use; `claude-agents auth NAME` logs in as NAME")
-    name = name_to_save(read_json(_live_files()[0])["oauthAccount"])
-    print(f"the account in use is {name}; log in as it again")
-    cmd_auth(cfg, argparse.Namespace(name=name, action="reauth", uid=uid))
+    with one_change():
+        uid = live_uuid()
+        if uid is None:
+            sys.exit("claude-agents: no account is in use; `claude-agents auth NAME` logs in "
+                     "as NAME")
+        name = name_to_save(read_json(_live_files()[0])["oauthAccount"])
+        print(f"the account in use is {name}; log in as it again")
+        _change(cfg, argparse.Namespace(name=name, action="reauth", uid=uid))
 
 
 def _nothing_to_switch(name: str, agents: list[Agent]) -> bool:
@@ -2167,11 +2220,16 @@ def _auth(cfg: Config, args) -> list | None:
     action = getattr(args, "action", None)
     if action == "delete":
         return _auth_delete(cfg, name)
+    if (name not in saved_accounts() or action in ("force", "reauth")) and not sys.stdin.isatty():
+        # No login prompt from a process nobody sees (the supervisor's own
+        # switch has no terminal), and no agent stopped for it.
+        sys.exit(f"claude-agents: logging in as {name} needs a terminal; nothing changed")
     agents = [a for a in list_agents(cfg.root) if not a.meta.get("stopped")]
     # Only those this switch starts again: `settle` watches no others.
     adopt = {a.sid for a in agents} if action == "adopt" else set()
     if action is None and _nothing_to_switch(name, agents):
         save_live()
+        mark_switched()  # a person's word that this is the account to be on
         end = login_end(live_login())
         print(f"{name} is already in use, by every agent; nothing stopped, nothing changed")
         if end:
@@ -2358,6 +2416,68 @@ def mark_switching(on: bool) -> None:
         path.touch()
     else:
         path.unlink(missing_ok=True)
+
+
+CHANGE_LOCK = "change.lock"
+EXIT_BUSY = 75  # another change runs, so this one did nothing
+
+
+def _change_lock() -> int | None:
+    """The lock a change of the login holds for as long as it runs, as an
+    open file, or None while another process has it. The kernel frees it
+    however the process ends, which the marker SWITCHING_FILE can't say."""
+    state_dir().mkdir(parents=True, exist_ok=True)
+    fd = os.open(state_dir() / CHANGE_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+@contextlib.contextmanager
+def one_change() -> typing.Iterator[None]:
+    """Refuse, before anything is stopped or written, while another change
+    runs: a person's or the supervisor's own. Two at once would undo each
+    other, and each would read the other's half-written login."""
+    fd = _change_lock()
+    if fd is None:  # the supervisor's own look at it (`change_running`) is over at once
+        time.sleep(0.5)
+        fd = _change_lock()
+    if fd is None:
+        print("claude-agents: another change of the Claude account is under way, by the "
+              "supervisor itself or at another terminal; nothing changed. Try again in a few "
+              "minutes (`claude-agents auth` shows the account in use)", file=sys.stderr)
+        sys.exit(EXIT_BUSY)
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
+def change_running() -> bool:
+    fd = _change_lock()
+    if fd is not None:
+        os.close(fd)
+    return fd is None
+
+
+SWITCHED_FILE = "switched"
+
+
+def mark_switched() -> None:
+    """Note when an `auth` last switched or logged in, for `Rotation`."""
+    state_dir().mkdir(parents=True, exist_ok=True)
+    (state_dir() / SWITCHED_FILE).touch()
+
+
+def switched_at() -> float:
+    """When `mark_switched` last ran, unix seconds (0: never)."""
+    try:
+        return (state_dir() / SWITCHED_FILE).stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def _keys(sid: str, *keys: str, literal: bool = False) -> None:
@@ -2846,9 +2966,8 @@ class LoginWatch:
 # With AGENTS_ACCOUNTS, the supervisor reads the live account's usage every
 # USAGE_EVERY_S and, once a window that stops work reaches AGENTS_USAGE_ALERT_AT
 # percent, alerts once, naming the saved accounts in that list and what it knows of
-# each. A person picks one and switches with `auth NAME`; the supervisor never
-# switches by itself (the owner's choice, 2026-12-05; automatic rotation may
-# come later). The access token goes in a request header and nowhere else: not
+# each. A person picks one and switches with `auth NAME`; only with
+# AGENTS_ROTATE does the supervisor switch by itself (see `Rotation`). The access token goes in a request header and nowhere else: not
 # argv, a log line or an alert. A failed read is logged by its type only.
 #
 # Which windows count (the names are those of the usage reply, which Claude
@@ -3118,8 +3237,244 @@ def bad_account_names(names: list[str]) -> int:
     return sum(1 for n in names if "@" in n or not ACCOUNT_RE.fullmatch(n))
 
 
+# --- switching by itself when an account is used up ------------------------------------
+#
+# With AGENTS_ROTATE, a plan window of the live account at 100% starts
+# `claude-agents auth NEXT` as a process of its own: the path a person takes
+# (stop, save the live login back, swap, restart, check). NEXT is the first
+# account after the live one in that list, round the end, that is saved, isn't
+# known to be used up and whose own sign-in hasn't ended. The list's order is
+# the owner's: by weekly reset, so that the next one is the one free longest.
+#
+# The weekly window used up: at once. The 5-hour one: also, unless it resets
+# within ROTATE_WAIT_S. An account seen used up is passed over until that
+# window's reset. Never within AGENTS_ROTATE_MIN_MINUTES of any switch, never a
+# login, and never while the trouble is the sign-in (a new account would hide
+# that a person is needed) or while the screens can't say yet whether it is.
+# Two changes never run at once (`one_change`): the later one does nothing. After a switch that fails, no more until a person
+# has switched. Account names go to the host's log only; the alerts have none.
+
+ROTATE_WAIT_S = 1800.0
+# How long after its start the supervisor doesn't take the agents' screens for
+# complete: until then they may not show yet that a sign-in is needed.
+SCREENS_S = 300.0
+ROTATE_FILE = "rotation.json"
+ROTATE_LOG = "rotate.log"  # the output of the switches it starts
+# How long a full window counts as used up when the reply gave no reset.
+WINDOW_S = {"five_hour": 5 * 3600.0, "seven_day": WEEK_S}
+FINISH_SWAP_S = 30.0  # the unit's TimeoutStopSec is 60, and stopping agents takes up to 20
+
+
+def start_switch(name: str) -> subprocess.Popen:
+    """Run `claude-agents auth NAME` as a process of its own, its output to
+    ROTATE_LOG; the supervisor goes on restarting the agents meanwhile."""
+    state_dir().mkdir(parents=True, exist_ok=True)
+    with open(state_dir() / ROTATE_LOG, "ab") as out:
+        return subprocess.Popen([sys.executable, os.path.abspath(__file__), "auth", name],
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+
+
+def used_up_until(windows: list[Window], now: float) -> tuple[str, float] | None:
+    """The full plan window that keeps the account used up, and until when;
+    the weekly one counts before the 5-hour one. None when neither is full."""
+    for name in ("seven_day", "five_hour"):
+        for w in windows:
+            if w.name == name and w.used >= 100 and (w.resets is None or w.resets > now):
+                return name, w.resets or now + WINDOW_S[name]
+    return None
+
+
+class Rotation:
+    """Switches to the next account of AGENTS_ROTATE (off without it). Its
+    file holds, by account ID, what was seen used up and until when ("full")
+    and each last weekly reset ("week"); the switch under way ("pending", its
+    start); and when one failed ("failed")."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.proc: subprocess.Popen | None = None
+        self.said: set[str] = set()  # logged or alerted once until things change
+        if bad := [n for n in cfg.rotate if not ACCOUNT_RE.fullmatch(n)]:
+            log(f"AGENTS_ROTATE: not account names: {' '.join(bad)}; switching by itself is off")
+            cfg.rotate = []
+
+    def _load(self) -> dict:
+        got = read_json(state_dir() / ROTATE_FILE)
+        full = got.get("full") if isinstance(got.get("full"), dict) else {}
+        week = got.get("week") if isinstance(got.get("week"), dict) else {}
+        def num(v) -> bool:
+            return isinstance(v, (int, float)) and not isinstance(v, bool)
+        return {"full": {k: v for k, v in full.items() if isinstance(v, list) and len(v) == 2
+                         and v[0] in WINDOW_S and num(v[1])},
+                "week": {k: v for k, v in week.items() if num(v)},
+                **{k: got[k] for k in ("pending", "failed") if num(got.get(k))}}
+
+    def _save(self, st: dict) -> None:
+        state_dir().mkdir(parents=True, exist_ok=True)
+        _write_600(state_dir() / ROTATE_FILE, st)
+
+    def _log_once(self, key: str, text: str) -> None:
+        if key not in self.said:
+            self.said.add(key)
+            log("rotation: " + text)
+
+    def busy(self) -> bool:
+        return "pending" in self._load()
+
+    def watch(self) -> None:
+        """Note how the switch under way ended, once it has."""
+        st = self._load()
+        if "pending" not in st:
+            return
+        if self.proc is not None:
+            if (code := self.proc.poll()) is None:
+                return
+            if code == EXIT_BUSY:
+                self.proc = None
+                del st["pending"]
+                self._save(st)
+                log("rotation: a person's change was under way; not switching")
+                return
+            ok, how = code == 0, f"`auth` exited {code}; see {state_dir() / ROTATE_LOG}"
+        else:  # the supervisor was restarted during it
+            if change_running():
+                return
+            ok, how = switched_at() >= st["pending"], "a restart of the supervisor cut it off"
+        self.proc = None
+        del st["pending"]
+        if not ok:
+            st["failed"] = time.time()
+        self._save(st)
+        if ok:
+            log(f"rotation: switched to {account_name(live_uuid())}")
+            return
+        log(f"rotation: the switch failed ({how}); no more until a person has switched")
+        send_alert(self.cfg, None, "rotate-failed",
+                   f"{self.cfg.host}: the change to the next Claude account failed, and agents "
+                   "may be waiting. No more changes by itself until a person has run "
+                   "`claude-agents auth NAME` or `claude-agents reauth` there.")
+
+    def finish_swap(self) -> None:
+        """When the supervisor stops: let a switch under way get past the
+        stopping of agents and the swap of the login, since whatever is left
+        in the unit is killed. The agents resume at the next start."""
+        began, end = self._load().get("pending", 0), time.monotonic() + FINISH_SWAP_S
+        while (self.proc is not None and self.proc.poll() is None
+               and switched_at() < began and time.monotonic() < end):
+            time.sleep(0.2)
+
+    def _seen(self, st: dict, uid: str, windows: list[Window], now: float) -> None:
+        """Note what a read of account ``uid`` says."""
+        full = {k: v for k, v in st["full"].items() if v[1] > now and k != uid}
+        if up := used_up_until(windows, now):
+            full[uid] = list(up)
+        week = next((w.resets for w in windows if w.name == "seven_day" and w.resets), None)
+        weeks = dict(st["week"])
+        if week:
+            # Whether an account keeps its weekly reset decides whether a list
+            # in reset order stays in order.
+            off = (week - weeks.get(uid, week) + WEEK_S / 2) % WEEK_S - WEEK_S / 2
+            if abs(off) > 3600:
+                log(f"rotation: the weekly reset of {account_name(uid)} moved from "
+                    f"{_clock_text(weeks[uid])} to {_clock_text(week)}")
+            if abs(week - weeks.get(uid, 0)) > 60:
+                weeks[uid] = week
+        if full != st["full"] or weeks != st["week"]:
+            st.update(full=full, week=weeks)
+            self._save(st)
+
+    def _next(self, st: dict, uid: str, now: float) -> tuple[str | None, list[str], list[float]]:
+        """The next account, why others were passed over (for the log), and
+        when those used up are free again."""
+        saved = saved_accounts()
+        order = self.cfg.rotate
+        at = next((i for i, n in enumerate(order) if _uuid(saved.get(n, {})) == uid), -1)
+        passed, free = [], []
+        for n in order[at + 1:] + order[:at + 1]:
+            login = saved.get(n, {})
+            other = _uuid(login)
+            end = login_end(login.get("claudeAiOauth"))
+            up = st["full"].get(other)
+            if other == uid:
+                continue
+            if not other:
+                passed.append(f"{n} (not saved)")
+            elif end is not None and end <= now:
+                passed.append(f"{n} (its sign-in {_end_text(end, now)})")
+            elif up and up[1] > now:
+                passed.append(f"{n} (used up until {_clock_text(up[1])})")
+                free.append(up[1])
+            else:
+                return n, passed, free
+        return None, passed, free
+
+    def step(self, now: float, windows: list[Window] | None, expired: bool,
+             sign_in: bool | None) -> None:
+        """After a usage read. ``sign_in``: as for `UsageWatch.check`. ``windows``: a good read's, else None;
+        ``expired``: no read, as the access token has lapsed, which it does
+        while every agent waits at a limit; what was last seen then holds."""
+        uid = live_uuid()
+        if not self.cfg.rotate or not uid or self.busy():
+            return
+        st = self._load()
+        if windows is not None:
+            self._seen(st, uid, windows, now)
+        elif not expired:
+            return
+        up = st["full"].get(uid)
+        if not up or up[1] <= now:
+            self.said.clear()
+            return
+        window, until = up
+        what = f"{account_name(uid)} has used up {PLAN_WINDOWS[window]}"
+        if sign_in is None or change_running():
+            return
+        if sign_in or signed_out(now):
+            self._log_once("sign-in", f"{what}, but a new sign-in is needed first; not switching")
+            return
+        if window == "five_hour" and until - now <= ROTATE_WAIT_S:
+            self._log_once("soon", f"{what}; it resets {_clock_text(until)}, so waiting for that")
+            return
+        if "failed" in st:
+            if switched_at() <= st["failed"]:
+                self._log_once("failed", f"{what}, but the last switch failed; not switching "
+                               "until a person has")
+                return
+            del st["failed"]
+            self._save(st)
+        if time.time() - switched_at() < self.cfg.rotate_min_s:
+            self._log_once("min", f"{what}, but the last switch was under "
+                           f"{_minutes(self.cfg.rotate_min_s)} ago; waiting")
+            return
+        name, passed, free = self._next(st, uid, now)
+        over = f"; passed over: {', '.join(passed)}" if passed else ""
+        if name is None:
+            self._log_once("none", f"{what}, and no account in AGENTS_ROTATE is free{over}")
+            if "none-alert" not in self.said and send_alert(
+                    self.cfg, None, "rotate-none",
+                    f"{self.cfg.host}: the Claude account in use is used up until "
+                    f"{_clock_text(until)}, and no other on the host's list is free"
+                    + (f" before {_clock_text(min(free))}" if free else "") + "."):
+                self.said.add("none-alert")
+            return
+        self.said.clear()
+        log(f"rotation: {what}; switching to {name}{over}")
+        st["pending"] = time.time()
+        self._save(st)
+        try:
+            self.proc = start_switch(name)
+        except OSError as exc:
+            log(f"rotation: could not start the switch: {exc}")
+            return  # `watch` reports it
+        send_alert(self.cfg, None, "rotate",
+                   f"{self.cfg.host}: the Claude account in use has used up "
+                   f"{PLAN_WINDOWS[window]}; changing every agent to the next account")
+
+
 class UsageWatch:
-    """The supervisor's usage alert (off without AGENTS_ACCOUNTS)."""
+    """The supervisor's usage reads: the alert (AGENTS_ACCOUNTS), the push
+    (AGENTS_USAGE_PUSH_URL) and `Rotation` (AGENTS_ROTATE); off without any."""
 
     def __init__(self, cfg: Config, read=None, clock=time.time, push_opener=None) -> None:
         self.cfg = cfg
@@ -3149,6 +3504,7 @@ class UsageWatch:
             log(f"AGENTS_ACCOUNTS: {bad} name(s) look like a login email or aren't "
                 "account names; usage alerts are off (save them under plain names with `auth`)")
             cfg.accounts = []
+        self.rotation = Rotation(cfg)
 
     def _once(self, event: str, key: str, text: str) -> None:
         if key not in self.said and send_alert(self.cfg, None, event, text):
@@ -3215,12 +3571,16 @@ class UsageWatch:
         except Exception as exc:  # noqa: BLE001 - its type only, never its text
             log(f"usage push: failed ({type(exc).__name__})")
 
-    def check(self, agents: list[Agent], at_limit: bool = False) -> None:
+    def check(self, agents: list[Agent], at_limit: bool = False,
+              sign_in: bool | None = False) -> None:
         """``at_limit``: some agent's screen shows a spend or usage limit,
         which the account's usage windows may not (an organisation's spend
-        limit isn't one of them); the push then says 2, at the limit."""
-        if not self.cfg.accounts and not self.cfg.push_url:
+        limit isn't one of them); the push then says 2, at the limit.
+        ``sign_in``: some agent's screen asks for a new sign-in; None while
+        the screens can't say yet, and then the account isn't changed."""
+        if not self.cfg.accounts and not self.cfg.push_url and not self.cfg.rotate:
             return
+        self.rotation.watch()
         now = self.clock()
         if now < self.next_read:
             return
@@ -3238,6 +3598,7 @@ class UsageWatch:
             self.last_read = (now, windows)
         usage = assess_usage(windows, self.cfg.alert_at, self._marks(windows, now))
         self._log_windows(windows, usage, expired)
+        self.rotation.step(now, None if expired else windows, expired, sign_in)
         window = PUSH_WINDOWS.get(usage.window) if usage.state in (1, 2) else None
         resets = usage.window_resets
         held = self.screen_window
@@ -3282,7 +3643,8 @@ class UsageWatch:
             return
         self.unknown_since = None
         self.said.discard("usage-unknown")
-        if not self.cfg.accounts:
+        # "Switch by hand" would be wrong while the supervisor does it.
+        if not self.cfg.accounts or self.rotation.busy():
             return
         try:
             live = live_account()
@@ -3321,8 +3683,10 @@ class UsageWatch:
                    + ("; the agents now draw on usage credits" if credits else "")
                    + (f" ({credits.used:.0f}% used)"
                       if credits and credits.used is not None else "")
-                   + ". Saved accounts: " + ", ".join(listed) + ". To move every agent: "
-                   "`claude-agents auth NAME`.")
+                   + ". Saved accounts: " + ", ".join(listed) + ". "
+                   + ("At 100% the supervisor changes to the next account by itself; to do it "
+                      "now" if self.cfg.rotate else "To move every agent")
+                   + ": `claude-agents auth NAME`.")
 
     def _marks(self, windows: list[Window] | None, now: float) -> dict[str, float]:
         """Keep this read's plan-window readings and give each its "near" mark."""
