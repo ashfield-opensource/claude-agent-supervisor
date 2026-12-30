@@ -3611,6 +3611,14 @@ def test_a_model_limit_counts_below_a_notice_that_wraps() -> None:
                          ) == "model-limit, resets 04:00Z"
 
 
+@pytest.mark.parametrize("notice", ["You've hit your limit · resets 3pm (UTC)",
+                                    "You've hit your org's monthly spend limit"])
+@pytest.mark.parametrize("gap", ["", "\n", "\n\n"])
+def test_a_model_limit_counts_below_either_notice_and_empty_lines(notice: str, gap: str) -> None:
+    assert ca.limit_kind(f"  ⎿  {notice}\n{gap}     Your Fable limit resets 4am (UTC).\n\n> \n"
+                         ) == "model-limit, resets 04:00Z"
+
+
 def test_an_agent_that_is_removed_doesnt_count_as_able_to_go_on(home: Path, monkeypatch) -> None:
     sup, agent, _ = _watcher(home, monkeypatch)
     sup.limits = {agent.sid: "model-limit"}
