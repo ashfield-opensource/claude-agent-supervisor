@@ -137,6 +137,8 @@ class Config:
     push_url: str = ""
     # AGENTS_USAGE_PUSH_TOKEN_FILE: the push's bearer token (64 hex, mode 600).
     push_token_file: Path = Path("~/.config/claude-agents/usage-push.token")
+    # AGENTS_AGENT_SETTINGS: auto-mode rules of one agent's own, session ID -> file.
+    agent_settings: dict[str, Path] = field(default_factory=dict)
 
     @property
     def plugins(self) -> list[str]:
@@ -155,6 +157,26 @@ def _alert_at(text: str) -> float:
         log(f"AGENTS_USAGE_ALERT_AT={text!r} isn't a percentage; using 90")
         return 90.0
     return got
+
+
+def _agent_settings(text: str) -> dict[str, Path]:
+    """AGENTS_AGENT_SETTINGS, "ID=FILE" entries separated by commas: the
+    agent's whole session ID, which a rename leaves alone and a fork doesn't
+    share, unlike its name. An entry that isn't one is logged and left out;
+    an ID given twice has no file, as there's no telling which was meant."""
+    got: dict[str, Path] = {}
+    twice = set()
+    for entry in filter(None, (e.strip() for e in text.split(","))):
+        sid, sep, file = (x.strip() for x in entry.partition("="))
+        path = Path(file).expanduser()
+        if not sep or not SID_RE.match(sid) or not path.is_absolute():
+            log(f"AGENTS_AGENT_SETTINGS: {entry!r} isn't SESSION-ID=/ABSOLUTE/FILE; left out")
+        elif sid in got:
+            log(f"AGENTS_AGENT_SETTINGS: {sid} is there twice; left out")
+            twice.add(sid)
+        else:
+            got[sid] = path
+    return {i: p for i, p in got.items() if i not in twice}
 
 
 def load_config(path: Path | None = None) -> Config:
@@ -190,6 +212,7 @@ def load_config(path: Path | None = None) -> Config:
         push_url=own.get("AGENTS_USAGE_PUSH_URL", "").strip(),
         push_token_file=Path(own.get("AGENTS_USAGE_PUSH_TOKEN_FILE", "")
                              or _home() / ".config/claude-agents/usage-push.token").expanduser(),
+        agent_settings=_agent_settings(own.get("AGENTS_AGENT_SETTINGS", "")),
     )
 
 
@@ -311,7 +334,51 @@ def remote_link(real: Path, session: str) -> str | None:
     return None
 
 
-def claude_args(agent: Agent, cfg: Config) -> list[str]:
+# The most an agent's own rules may take as JSON. They go on its command line,
+# which tmux refuses whole from about 15,000 bytes, and the rest needs room.
+OWN_RULES_MAX = 8000
+
+
+class SettingsRefused(ValueError):
+    """An agent's own settings file that isn't used, and why."""
+
+
+def own_auto_mode(agent: Agent, cfg: Config) -> dict[str, list[str]]:
+    """The auto-mode rules AGENTS_AGENT_SETTINGS gives this one agent, or {}.
+
+    Its file may hold autoMode.environment and autoMode.allow, lists of
+    sentences, and nothing else: whatever else it holds, a permission, a
+    hook, a variable, refuses the whole file (SettingsRefused). Claude Code
+    adds the rules to the machine's own; "$defaults" always goes in front, so
+    that neither its defaults nor those of the machine are ever replaced."""
+    path = cfg.agent_settings.get(agent.sid)
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError) as exc:
+        # ValueError: not JSON, or not UTF-8. RecursionError: nested too deep.
+        reason = exc.strerror if isinstance(exc, OSError) else "not valid JSON"
+        raise SettingsRefused(reason or type(exc).__name__) from None
+    if not isinstance(data, dict) or not isinstance(data.get("autoMode"), dict):
+        raise SettingsRefused("no autoMode section")
+    other = [k for k in data if k != "autoMode"]
+    other += [f"autoMode.{k}" for k in data["autoMode"] if k not in ("environment", "allow")]
+    if other:
+        raise SettingsRefused("it may hold only autoMode.environment and autoMode.allow, "
+                              f"but has {', '.join(sorted(other))[:200]}")
+    rules = {}
+    for key, value in data["autoMode"].items():
+        if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+            raise SettingsRefused(f"autoMode.{key} isn't a list of sentences")
+        rules[key] = ["$defaults", *(v for v in value if v != "$defaults")]
+    size = len(json.dumps(rules).encode())
+    if size > OWN_RULES_MAX:
+        raise SettingsRefused(f"too long: {size} bytes of rules, at most {OWN_RULES_MAX}")
+    return rules
+
+
+def claude_args(agent: Agent, cfg: Config, own: dict[str, list[str]] | None = None) -> list[str]:
     name = agent.name
     # --name every time: the JSON follows the live session's name (which is
     # where renames made in the app show up; they are not recorded in the
@@ -319,9 +386,15 @@ def claude_args(agent: Agent, cfg: Config) -> list[str]:
     args = [cfg.claude, "--remote-control", name, "--name", name]
     if cfg.channels:
         args += ["--channels", *cfg.channels]
+    settings: dict = {}
     if cfg.plugins:
         # Enabled for agents only, not for every Claude session on the machine.
-        args += ["--settings", json.dumps({"enabledPlugins": {p: True for p in cfg.plugins}})]
+        settings["enabledPlugins"] = {p: True for p in cfg.plugins}
+    if own:
+        settings["autoMode"] = own
+    if settings:
+        # In one argument: of several --settings, Claude Code reads the last.
+        args += ["--settings", json.dumps(settings)]
     if has_transcript(agent.real, agent.sid):
         args += ["--resume", agent.sid]
     elif agent.meta.get("fork_from"):
@@ -656,7 +729,12 @@ def start(agent: Agent, cfg: Config) -> None:
     if memory_args(agent, cfg):
         session_env.setdefault("XDG_RUNTIME_DIR", user_bus_env()["XDG_RUNTIME_DIR"])
     env = [x for k, v in session_env.items() for x in ("-e", f"{k}={v}")]
-    args = memory_args(agent, cfg) + claude_args(agent, cfg)
+    refused = None
+    try:
+        own = own_auto_mode(agent, cfg)
+    except SettingsRefused as exc:  # starts all the same, without them
+        own, refused = {}, str(exc)
+    args = memory_args(agent, cfg) + claude_args(agent, cfg, own)
     if pane(agent.sid) is not None:
         r = tmux("respawn-pane", "-k", "-t", f"={agent.sid}:", "-c", str(agent.real), *env, *args)
     else:
@@ -671,6 +749,14 @@ def start(agent: Agent, cfg: Config) -> None:
            else "forking " + agent.meta["fork_from"] if "--fork-session" in args
            else "new conversation")
     log(f"{agent.name} ({agent.sid}): started in {agent.real} ({how})")
+    if own:
+        log(f"{agent.name}: with its own auto-mode rules from {cfg.agent_settings[agent.sid]} ("
+            + ", ".join(f"{len(v) - 1} {k}" for k, v in own.items()) + ")")
+    if refused:
+        text = (f"{agent.name} runs without its own settings: "
+                f"{cfg.agent_settings[agent.sid]}: {refused}")
+        log(text)
+        send_alert(cfg, agent, "settings", text)
 
 
 # --- waiting at a prompt ------------------------------------------------------------
@@ -1293,6 +1379,8 @@ class Supervisor:
             signal.signal(sig, lambda *_: setattr(self, "stopping", True))
         log(f"supervising {self.cfg.root}")
         self.cfg.memory_capped = probe_memory_cap(self.cfg)
+        for sid in self.cfg.agent_settings.keys() - {a.sid for a in list_agents(self.cfg.root)}:
+            log(f"AGENTS_AGENT_SETTINGS: no agent has the ID {sid}")
         while not self.stopping:
             try:
                 self.tick()

@@ -196,6 +196,89 @@ def test_command_line(home: Path) -> None:
     assert "--channels" not in bare and "--settings" not in bare
 
 
+def _own(home: Path, data) -> Path:
+    path = home / "own.json"
+    path.write_text(data if isinstance(data, str) else json.dumps(data))
+    return path
+
+
+def _started(home: Path, monkeypatch, agent, cfg) -> tuple[dict, list]:
+    """What start() hands Claude Code as --settings, and the alerts it sent."""
+    calls, alerts = [], []
+    monkeypatch.setattr(ca, "pane", lambda sid: None)
+    monkeypatch.setattr(ca, "tmux", lambda *a: calls.append(a) or
+                        subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(ca, "send_alert", lambda c, a, event, text: alerts.append((event, text)))
+    ca.start(agent, cfg)
+    args = next(c for c in calls if c[0] == "new-session")
+    assert args.count("--settings") <= 1  # Claude Code reads only the last
+    return json.loads(args[args.index("--settings") + 1]) if "--settings" in args else {}, alerts
+
+
+def test_one_agents_own_rules_reach_it_and_no_other(home: Path, monkeypatch) -> None:
+    path = _own(home, {"autoMode": {"environment": ["Trusted repo: x/y"],
+                                    "allow": ["$defaults", "Push to x/y"]}})
+    a, b = _agent(home, "builder"), _agent(home, "other")
+    cfg = _cfg(home, channels=["plugin:xmpp@xmpp-mcp"], agent_settings={a.sid: path})
+    plugins = {"enabledPlugins": {"xmpp@xmpp-mcp": True}}
+    mine = {**plugins, "autoMode": {"environment": ["$defaults", "Trusted repo: x/y"],
+                                    "allow": ["$defaults", "Push to x/y"]}}
+    assert _started(home, monkeypatch, a, cfg) == (mine, [])
+    assert _started(home, monkeypatch, b, cfg) == (plugins, [])
+    # They stay with the session, whatever either agent calls itself.
+    a.update(name="renamed")
+    b.update(name="builder")
+    assert _started(home, monkeypatch, a, cfg) == (mine, [])
+    assert _started(home, monkeypatch, b, cfg) == (plugins, [])
+
+
+@pytest.mark.parametrize("data, why", [
+    ({"autoMode": {"allow": ["a"]}, "permissions": {"allow": ["Bash"]}}, "permissions"),
+    ({"autoMode": {"allow": ["a"]}, "hooks": {}}, "hooks"),
+    ({"autoMode": {"allow": ["a"], "soft_deny": []}}, "autoMode.soft_deny"),
+    ({"autoMode": {"allow": "a"}}, "autoMode.allow isn't a list"),
+    ({"autoMode": {"environment": ["a", 1]}}, "autoMode.environment isn't a list"),
+    ({"autoMode": {"environment": [" "]}}, "autoMode.environment isn't a list"),
+    ({"autoMode": ["a"]}, "no autoMode"),
+    ([], "no autoMode"),
+    ("{", "not valid JSON"),
+    ("[" * 200_000, "not valid JSON"),  # nested too deep for the parser
+    ({"autoMode": {"allow": ["a" * 4000], "environment": ["b" * 4000]}}, "too long: 80"),
+    ({"autoMode": {"allow": ["é" * 1500]}}, "too long: 90"),  # counted as sent: \\u00e9
+    (None, "No such file"),
+])
+def test_a_file_with_anything_else_is_refused_whole(home: Path, monkeypatch, data, why) -> None:
+    path = home / "missing.json" if data is None else _own(home, data)
+    a = _agent(home, "builder")
+    got, alerts = _started(home, monkeypatch, a, _cfg(home, agent_settings={a.sid: path}))
+    assert got == {}  # it starts all the same, without them
+    [(event, text)] = alerts
+    assert event == "settings" and why in text and str(path) in text
+
+
+def test_agent_settings_in_the_config(home: Path, capsys) -> None:
+    one, two, three = (f"aaaa{n}111-0000-4000-8000-000000000001" for n in (1, 2, 3))
+    path = home / "config.env"
+    path.write_text(f"AGENTS_AGENT_SETTINGS='{one}=/a/b.json, {two}=/c=d.json, bad,"
+                    f" builder=/x, aaaa1111=/y, {two[:-1]}=/z, {one}x=/z, {three}=rel.json'\n")
+    assert ca.load_config(path).agent_settings == {one: Path("/a/b.json"), two: Path("/c=d.json")}
+    said = capsys.readouterr().out
+    for left_out in ("'bad'", "'builder=/x'", "'aaaa1111=/y'", f"'{three}=rel.json'"):
+        assert left_out in said
+    path.write_text(f"AGENTS_AGENT_SETTINGS={one}=/1,{one}=/2,{two}=/3\n")
+    assert ca.load_config(path).agent_settings == {two: Path("/3")}
+    assert f"{one} is there twice" in capsys.readouterr().out
+
+
+def test_a_settings_id_no_agent_has_is_logged(home: Path, monkeypatch, capsys) -> None:
+    a, gone = _agent(home, "builder"), "aaaa1111-0000-4000-8000-000000000001"
+    sup = ca.Supervisor(_cfg(home, agent_settings={a.sid: Path("/a"), gone: Path("/b")}))
+    monkeypatch.setattr(sup, "tick", lambda: setattr(sup, "stopping", True))
+    sup.run()
+    said = capsys.readouterr().out
+    assert f"no agent has the ID {gone}" in said and a.sid not in said
+
+
 def test_resolve_by_name_id_or_prefix(home: Path) -> None:
     a = _agent(home, "Reviewer", sid="aaaa1111-0000-4000-8000-000000000001")
     b = _agent(home, "builder", sid="aaaa2222-0000-4000-8000-000000000002")

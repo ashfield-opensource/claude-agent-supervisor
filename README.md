@@ -258,6 +258,30 @@ are shared in proportion to weight instead. On an idle host it costs nothing.
 It uses the same scope as the memory ceiling, and applies as each agent
 next starts.
 
+**Auto-mode rules for one agent.** The machine's `~/.claude/settings.json`
+applies to every agent on it. `AGENTS_AGENT_SETTINGS="SESSION-ID=/path/file.json"`
+(several separated by commas) gives one agent some auto-mode rules of its own,
+which Claude Code adds to the machine's. It goes by the agent's whole session
+ID (`claude-agents list` shows it), as a rename doesn't change that and a fork
+gets a new one:
+
+```json
+{"autoMode": {"environment": ["Trusted repo: …"], "allow": ["…"]}}
+```
+
+- The file may hold `autoMode.environment` and `autoMode.allow` and nothing
+  else. A permission, a hook, a variable or `soft_deny` in it refuses the whole
+  file. `"$defaults"` is always put in front, so nothing is replaced.
+- Its rules may take 8,000 bytes at most, as they go on the agent's command line.
+- With a refused, broken or missing file the agent starts without its rules,
+  and the supervisor logs why and alerts (event `settings`). An ID that no agent
+  has is logged when the supervisor starts.
+- It's read when the agent starts, so a change applies from its next start.
+- **It widens what that agent may do without asking.** Keep the file in a
+  repository where a change needs approval, and have the reviewed version
+  copied to the machine; the supervisor doesn't check where it came from. An
+  agent that runs as the same user could write to it, as to `settings.json`.
+
 **Remote Control after a login change.** When the machine's claude.ai login
 changes (a new plan, logging out and in), every session's Remote Control drops
 with "Remote Control disconnected … run /remote-control". The supervisor
