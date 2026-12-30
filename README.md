@@ -374,7 +374,8 @@ in the log and no more. When one that counts reaches `AGENTS_USAGE_ALERT_AT`
 percent (default 90), or, for a window rising slowly, the
 higher level that still leaves 3 hours at its rate (from the first to the
 last read of it over the past day, once they span an hour; a window that
-fell starts again), it alerts once through `AGENTS_ALERT_CMD` (`usage-high`, with
+fell starts again), or, for the weekly window, from 85% on while its average
+rate since it began wouldn't last until its reset, it alerts once through `AGENTS_ALERT_CMD` (`usage-high`, with
 `$ALERT_AGENT` empty), naming the account in use, when its window resets,
 and each listed account with what it knows of it: in use, used up until a
 time (an account it saw at the mark while in use, until its window resets;
@@ -382,8 +383,9 @@ an hour if the read gave no reset time; kept in the state directory's
 `accounts.json`), not saved, or unknown until in use (only the live
 account's usage can be read). A person then picks one and switches with
 `claude-agents auth NAME`. **It never switches by itself**: which account
-comes next matters, so that is the owner's choice for now. It alerts again
-only once the usage has dropped below the mark, or for another account. It
+comes next matters, so that is the owner's choice for now. A window
+at its mark counts as near until its percentage falls, however slowly the
+agents work meanwhile. It alerts again only after that, or for another account. It
 says `usage-unknown` once at the second failed read in a row (with
 `AGENTS_USAGE_PUSH_URL` too, without `AGENTS_ACCOUNTS`); a failed read
 is logged by its HTTP status, or its type, only. The access token it reads
@@ -403,7 +405,7 @@ work-1`). Unset: no reads.
 **Pushing the usage state.** With `AGENTS_USAGE_PUSH_URL` (an `https://`
 URL; any other turns it off with a log line), each usage read, every 5
 minutes, also POSTs `{"generated": <unix seconds>, "state": N}` there, with
-N 0 when every window that counts is below `AGENTS_USAGE_ALERT_AT`, 1 at or
+N 0 when every window that counts is below its mark (above), 1 at or
 above it (or at 100% with usage credits still to draw on), 2 at 100% without
 any or while any agent's screen shows a spend or usage limit, and 3 when the
 read failed or had neither window (a lapsed token isn't a failed read for a

@@ -3438,3 +3438,106 @@ def test_every_push_carries_the_end_of_the_sign_in(tmp_path: Path, monkeypatch) 
     _tick(w, clock)
     assert set(_pushed(op)[-1]) == {"generated", "state"}
     assert b"uuid" not in b"".join(r.data for r in op.requests)
+
+
+# --- the weekly window's "near" -----------------------------------------------------------
+
+
+def test_the_weekly_mark_is_the_share_of_the_week_gone_by() -> None:
+    now = 1_000_000.0
+    assert ca.week_mark(None, now) is None
+    assert ca.week_mark(now - 1, now) is None and ca.week_mark(now + 8 * DAY, now) is None
+    assert ca.week_mark(now + 3 * DAY, now) == 85.0  # 57% of the week gone
+    assert round(ca.week_mark(now + DAY, now), 1) == 85.7
+    assert ca.week_mark(now + 3600, now) > 99
+
+
+@pytest.mark.parametrize("used,left,state", [
+    (84.0, 3 * DAY, 0),    # a busy start below 85%
+    (85.0, 3 * DAY, 1),
+    (93.0, 1 * DAY, 1),    # the case the old rule cleared
+    (96.0, 3600.0, 0),     # an hour left, and slow: it lasts
+])
+def test_the_weekly_window_is_near_while_it_wouldnt_last(tmp_path: Path, monkeypatch,
+                                                         used, left, state) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    resets = clock.now + left + 13 * ca.USAGE_EVERY_S
+    # An hour of slow rise, so that the 3-hour rule alone puts the mark near 99%.
+    for n in range(13):
+        usage["windows"] = _w((1.0, None), (used - 0.4 + n / 30, resets))
+        _tick(w, clock)
+    assert _pushed(op)[-1]["state"] == state
+
+
+def test_the_5_hour_window_has_no_weekly_mark(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    usage["windows"] = _w((86.0, clock.now + 4 * 3600), (1.0, clock.now + 3 * DAY))
+    _tick(w, clock)
+    assert _pushed(op)[-1]["state"] == 0
+
+
+def test_a_near_window_stays_near_until_it_falls(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+
+    def state(used: float) -> int:
+        usage["windows"] = _w((used, None))
+        _tick(w, clock)
+        return _pushed(op)[-1]["state"]
+
+    for n in range(13):
+        state(60.0 + 2 * n)  # 24% an hour: the mark is 90
+    assert state(91.0) == 1
+    # The agents pause: the rate falls, and the mark by itself would be over 91.
+    assert [state(91.0) for _ in range(300)][-1] == 1
+    assert state(91.5) == 1
+    assert state(80.0) == 0  # it reset, or credit was given back
+    for n in range(300):     # a day of slow rise from there
+        last = state(80.0 + n / 25)
+    assert last == 0         # 92% with days to go at that rate: today's rule again
+
+
+def test_a_switch_of_account_starts_the_marks_afresh(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    _login(tmp_path, "uuid-a", "tok")
+    usage["windows"] = _w((1.0, None), (95.0, clock.now + 3 * DAY))
+    _tick(w, clock)
+    assert _pushed(op)[-1]["state"] == 1 and w.near_from
+    _login(tmp_path, "uuid-b", "tok")
+    usage["windows"] = _w((1.0, None), (95.0, clock.now + 3600))  # as full, but at its end
+    monkeypatch.setattr(ca, "near_mark", lambda at, kept: 99.0)
+    _tick(w, clock)
+    assert _pushed(op)[-1]["state"] == 0
+
+
+def test_a_flat_first_hour_doesnt_hold_near(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    resets = clock.now + 5 * 3600
+    seen = []
+    for n in range(50):  # flat for 70 minutes at 96%, then slowly up
+        usage["windows"] = _w((1.0, None), (96.0 + max(0, n - 14) / 30, resets))
+        _tick(w, clock)
+        seen.append(_pushed(op)[-1]["state"])
+    assert seen[0] == 1 and seen[-1] == 0 and not w.near_from
+
+
+def test_a_fall_over_a_day_without_reads_lets_near_go(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    usage["windows"] = _w((1.0, None), (90.0, clock.now + 2 * DAY))
+    _tick(w, clock)
+    assert w.near_from == {"seven_day": 90.0}
+    clock.now += 2.5 * DAY
+    usage["windows"] = _w((1.0, None), (5.0, clock.now + 6 * DAY))
+    _tick(w, clock)
+    assert _pushed(op)[-1]["state"] == 0 and w.near_from == {}
+
+
+def test_a_lapsed_token_after_a_switch_isnt_the_old_accounts_usage(tmp_path: Path,
+                                                                  monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    _login(tmp_path, "uuid-a", "tok")
+    usage["windows"] = _w((1.0, None), (95.0, clock.now + 3 * DAY))
+    _tick(w, clock)
+    _login(tmp_path, "uuid-b", "tok")
+    usage["windows"] = ca.TOKEN_EXPIRED
+    _tick(w, clock)
+    assert [p["state"] for p in _pushed(op)] == [1, 3] and w.near_from == {}
