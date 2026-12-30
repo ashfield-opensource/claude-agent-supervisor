@@ -3215,3 +3215,193 @@ def test_a_screen_limit_keeps_its_window_with_the_host_clock_a_little_behind(
     clock.now = reset - 60  # the reply has reset; this host's clock hasn't
     w.check([], at_limit=True)
     assert [p.get("window") for p in _pushed(op)] == [1, 1]
+
+
+# --- the end of the sign-in ---------------------------------------------------------------
+
+DAY = 86400.0
+
+
+def _login_ends(home: Path, end: float | None, access: float | None = None,
+                uid: str = "uuid-a") -> None:
+    _login(home, uid, "tok-secret")
+    cred_p = ca._live_files()[1]
+    cred = ca.read_json(cred_p)
+    if end is not None:
+        cred["claudeAiOauth"]["refreshTokenExpiresAt"] = int(end * 1000)
+    if access is not None:
+        cred["claudeAiOauth"]["expiresAt"] = int(access * 1000)
+    cred_p.write_text(json.dumps(cred))
+
+
+def _login_watch(home: Path, monkeypatch, ok: bool = True):
+    alerts = _Alerts(ok)
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    clock = [1_800_000_000.0]
+    cfg = _cfg(home, alert_cmd="true", host="host1")
+    return ca.LoginWatch(cfg, clock=lambda: clock[0]), clock, alerts, cfg
+
+
+def test_the_end_of_the_sign_in_is_said_at_each_stage_once(home: Path, monkeypatch,
+                                                           capsys) -> None:
+    w, clock, alerts, cfg = _login_watch(home, monkeypatch)
+    end = clock[0] + 8 * DAY
+    _login_ends(home, end)
+    w.check()
+    assert alerts.sent == []  # 8 days
+    for left, says in ((6.5, "in 6 days"), (1.5, "in 1 day."), (-0.1, "ended ")):
+        clock[0] = end - left * DAY
+        w.check()
+        w.check()
+        assert says in alerts.sent[-1][1]
+        # A new supervisor doesn't say it again.
+        w = ca.LoginWatch(cfg, clock=lambda: clock[0])
+        w.check()
+    assert [e for e, _ in alerts.sent] == ["sign-in"] * 3
+    said = "".join(t for _, t in alerts.sent) + capsys.readouterr().out
+    for secret in ("tok-secret", "uuid-a", "example.com"):
+        assert secret not in said
+
+
+def test_a_new_sign_in_starts_the_warnings_afresh(home: Path, monkeypatch) -> None:
+    w, clock, alerts, _ = _login_watch(home, monkeypatch)
+    _login_ends(home, clock[0] + 1 * DAY)
+    w.check()
+    _login_ends(home, clock[0] + 30 * DAY)
+    w.check()
+    assert len(alerts.sent) == 1  # renewed: nothing to say
+    clock[0] += 24 * DAY
+    w.check()
+    assert len(alerts.sent) == 2
+
+
+def test_a_switch_to_an_account_about_to_end_is_said(home: Path, monkeypatch) -> None:
+    w, clock, alerts, _ = _login_watch(home, monkeypatch)
+    _login_ends(home, clock[0] + 5 * DAY)
+    w.check()
+    _login_ends(home, clock[0] + 4 * DAY, uid="uuid-b")
+    w.check()
+    assert len(alerts.sent) == 2
+
+
+def test_a_failed_sign_in_warning_is_sent_again_later(home: Path, monkeypatch) -> None:
+    w, clock, alerts, _ = _login_watch(home, monkeypatch, ok=False)
+    _login_ends(home, clock[0] + 5 * DAY)
+    w.check()
+    w.check()
+    assert len(alerts.sent) == 1
+    alerts.ok = True
+    clock[0] += ca.LOGIN_RETRY_S
+    w.check()
+    w.check()
+    assert len(alerts.sent) == 2
+
+
+@pytest.mark.parametrize("bad", [None, "soon", True, -5, float("inf")])
+def test_a_sign_in_without_a_readable_end_is_logged_once(home: Path, monkeypatch, capsys,
+                                                         bad) -> None:
+    w, _, alerts, _ = _login_watch(home, monkeypatch)
+    _login_ends(home, None)
+    cred_p = ca._live_files()[1]
+    cred = ca.read_json(cred_p)
+    if bad is not None:
+        cred["claudeAiOauth"]["refreshTokenExpiresAt"] = bad
+    cred_p.write_text(json.dumps(cred))
+    w.check()
+    w.check()
+    assert alerts.sent == []
+    assert capsys.readouterr().out.count("doesn't say when it ends") == 1
+
+
+def test_signed_out_needs_both_times_past(home: Path) -> None:
+    now = time.time()
+    assert not ca.signed_out()  # no login in the file: can't tell
+    for end, access, want in ((-1, -1, True), (-1, 1, False), (1, -1, False),
+                              (None, -1, False), (-1, None, True)):
+        _login_ends(home, end and now + end * DAY, access and now + access * DAY)
+        assert ca.signed_out() is want, (end, access)
+
+
+def test_nothing_is_typed_into_a_session_that_is_signed_out(home: Path, monkeypatch,
+                                                           no_tmux: list) -> None:
+    a = _agent(home, "reviewer")
+    now = time.time()
+    live = {"sessionId": a.sid, "name": "reviewer", "status": "idle",
+            "startedAt": int((now - ca.RC_START_S - 60) * 1000)}
+    monkeypatch.setattr(ca, "live_session", lambda pid: live)
+    monkeypatch.setattr(ca, "screen", lambda name: "")
+    clock = [10_000.0]
+    monkeypatch.setattr(ca.time, "monotonic", lambda: clock[0])
+    typed = ("send-keys", "-t", f"={a.sid}:", "-l", "/remote-control")
+    sup = ca.Supervisor(_cfg(home))
+
+    def follow(seconds: float) -> int:
+        no_tmux.clear()
+        for _ in range(int(seconds // 60)):
+            sup._follow(a, ca.Pane(False, 1, ""))
+            clock[0] += 60
+        return no_tmux.count(typed)
+
+    _login_ends(home, now - 60, access=now - 60)
+    assert follow(3600) == 0
+    _login_ends(home, now + 30 * DAY, access=now + 3600)
+    sup.limits[a.sid] = ca.SIGN_IN  # the notice, with a login that looks whole
+    assert follow(3600) == 2
+    sup.limits.clear()
+    clock[0] += ca.RC_NOTICE_RETRY_S
+    assert follow(3600) > 10
+
+
+def test_auth_says_until_when_the_sign_in_lasts(auth_home: Path, capsys) -> None:
+    cfg = _cfg(auth_home)
+    now = time.time()
+    _login_ends(auth_home, now + 40 * DAY + 60)
+    ca.save_live("first")
+    _login_ends(auth_home, now + 6 * DAY + 60, uid="uuid-b")
+    ca.save_live("second")
+    ca.cmd_auth(cfg, _args(name=None))
+    out = capsys.readouterr().out
+    assert "the sign-in in use ends" in out and "in 6 days" in out
+    assert "first's saved sign-in ends" in out and "in 40 days" in out
+    assert "second's saved" not in out
+    a = _agent(auth_home, "reviewer")
+    a.update(account="uuid-b")
+    ca.cmd_auth(cfg, _args(name="first"))
+    assert "force" not in capsys.readouterr().out
+    ca.cmd_auth(cfg, _args(name="second"))
+    out = capsys.readouterr().out
+    assert "in 6 days; `claude-agents auth second force` renews it" in out
+
+
+def test_auth_with_the_account_in_use_stops_nothing(auth_home: Path, monkeypatch, capsys) -> None:
+    cfg = _cfg(auth_home)
+    _login_ends(auth_home, time.time() + 6 * DAY + 60)
+    ca.save_live("first")
+    a = _agent(auth_home, "reviewer")
+    a.update(account="uuid-a")
+    stopped = []
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: stopped.append(sids))
+    ca.cmd_auth(cfg, _args(name="first"))
+    out = capsys.readouterr().out
+    assert stopped == [] and "already in use, by every agent; nothing stopped" in out
+    assert "claude-agents auth first force" in out and "in 6 days" in out
+    # An agent held under another account is what that command is for.
+    a.update(account="uuid-gone", account_org="org")
+    ca.cmd_auth(cfg, _args(name="first"))
+    assert stopped and ca.read_json(a.json_path)["account"] == "uuid-a"
+
+
+def test_the_switch_alert_and_list_say_the_end(home: Path, monkeypatch, capsys) -> None:
+    cfg = _cfg(home, alert_cmd="true", host="host1")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    _login_ends(home, time.time() + 6 * DAY + 60)
+    ca.report_switch(cfg, [("A", "back")], ok=True)
+    assert "1 of 1 back; the sign-in now in use ends" in alerts.sent[0][1]
+    assert "\n" not in alerts.sent[0][1]
+    ca.report_switch(cfg, [("A", "back")], ok=True, what="recovery")
+    assert "sign-in" not in alerts.sent[1][1]
+    ca.create(cfg, "A")
+    monkeypatch.setattr(ca, "pane", lambda sid: None)
+    ca.cmd_list(cfg, None)
+    assert "the sign-in in use ends" in capsys.readouterr().out

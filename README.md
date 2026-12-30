@@ -222,6 +222,19 @@ sign-in`. The login is shared, so the rest of the host is about to stop. The
 supervisor sends this itself, so send these alerts to somebody who doesn't
 run on the same login.
 
+**Before the sign-in ends.** A Claude sign-in lasts about a month, and only a
+person can make a new one. The supervisor reads the end of the one in use
+from Claude Code's own file and runs the command (`$ALERT_EVENT` `sign-in`,
+`$ALERT_AGENT` empty) 7 days before it, 2 days before it and when it has
+come: `HOST: the Claude sign-in in use ends 2027-01-13 13:27Z, in 6 days. …`.
+It never says which account. `claude-agents list` shows the same end, and
+`claude-agents auth` that of each saved account too: a saved account brings
+its old end back when you switch to it. `claude-agents auth NAME force`
+renews one. With a Claude Code that doesn't record the end, nothing is
+said but one line in the log. Once the sign-in has run out, the supervisor
+stops typing `/remote-control` into sessions, which can't connect then; while a
+session only shows a signed-out notice, it tries every 30 minutes.
+
 **A memory ceiling per agent.** An agent's tests run as its children, so
 one runaway test can take the whole host's memory and starve every other
 agent (one reached 38 GB in four minutes). With `AGENTS_MEMORY_MAX` set (e.g.
@@ -277,6 +290,8 @@ unencrypted. Encrypt the volume that holds `/home`.
 
 `claude-agents auth NAME force` logs in afresh as NAME, ignoring its saved
 login (and replacing it), even when NAME is the account in use.
+Without `force`, naming the account in use renews nothing, so when every agent
+already runs under it `auth` says so and stops none of them.
 `claude-agents auth NAME delete` deletes NAME's saved login, switching
 nothing; it refuses the account in use, and also drops the moves approved
 for NAME (below) unless a `claude` runs, which rewrites that file itself.

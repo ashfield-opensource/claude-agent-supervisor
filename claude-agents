@@ -85,6 +85,7 @@ NOT_ANSWERING_S = 900  # a message queued this long and unread: say so
 QUIET_BUSY_S = 7200  # mid-turn this long...
 QUIET_SILENT_S = 1800  # ...with nothing written to its transcript this long: say so
 RC_CONFIRM_S = 15  # Remote Control must read as down on two checks this far apart
+RC_NOTICE_RETRY_S = 1800  # the same, while the session shows a signed-out notice
 RC_START_S = 180  # a process this old with no Remote Control record of its own never started it
 
 
@@ -944,6 +945,7 @@ class Supervisor:
         self.limits_said: dict[str, str | None] = {}  # what the last limit alert said
         self.stopping = False
         self.usage_watch = UsageWatch(cfg)
+        self.login_watch = LoginWatch(cfg)
 
     def tick(self) -> None:
         for entry in legacy_entries(self.cfg.root):
@@ -970,6 +972,7 @@ class Supervisor:
             self.busy_since.pop(sid)
         self.usage_watch.check(list(agents.values()),
                                at_limit=any(k != SIGN_IN for k in self.limits.values()))
+        self.login_watch.check()
         for sid, agent in agents.items():
             p = pane(sid)
             up = p is not None and not p.dead and not agent.meta.get("stopped")
@@ -1223,9 +1226,17 @@ class Supervisor:
         RC_RETRY_S. Claude Code reconnects it to the account now logged in,
         and a session of another account carries on there as a copy, under a
         new ID the agent's record doesn't have. So while the live account
-        isn't the agent's own, nothing is typed; that is said once."""
+        isn't the agent's own, nothing is typed; that is said once. Nor is
+        anything typed while the login has run out (signed_out): it can't connect
+        then, and each try pushes the signed-out notice further up the screen,
+        out of `limit_kind`'s sight. With that notice on the screen but the
+        login looking whole (refused by the server, or renewed since by hand)
+        it is tried every RC_NOTICE_RETRY_S."""
         now = time.monotonic()
-        if live.get("status") != "idle" or now < self.rc_typed.get(agent.sid, -RC_RETRY_S) + RC_RETRY_S:
+        retry = RC_NOTICE_RETRY_S if self.limits.get(agent.sid) == SIGN_IN else RC_RETRY_S
+        if live.get("status") != "idle" or now < self.rc_typed.get(agent.sid, -retry) + retry:
+            return
+        if signed_out():
             return
         since = int(live.get("startedAt") or 0)
         # Down: disconnected since this process started, or never up in it
@@ -1487,6 +1498,8 @@ def cmd_list(cfg: Config, _args) -> None:
             link = links[-1] if links else ""
         where = f"{a.worktree} -> {a.real}" if a.worktree.is_symlink() else str(a.real)
         print(f"{a.name:20} {status:12} {a.sid}  {link}\n{'':20} {where}")
+    if end := login_end(live_login()):
+        print(f"the sign-in in use {_end_text(end, time.time())}")
     last = read_json(state_dir() / LAST_SWITCH_FILE)
     if last.get("agents"):
         kinds = last["agents"]
@@ -1990,12 +2003,37 @@ def cmd_auth(cfg: Config, args) -> None:
                  + ", ".join(failed))
 
 
+def _nothing_to_switch(name: str, agents: list[Agent]) -> bool:
+    """Whether saved account ``name`` is in use and every agent already runs
+    under it, so that a switch to it would only restart them all."""
+    saved, live = saved_accounts().get(name), live_account()
+    uid = _uuid(live) if live else ""
+    return bool(saved and uid and _uuid(saved) == uid
+                and all(a.meta.get("account") == uid for a in agents))
+
+
+def _say_end(name: str) -> None:
+    """After a switch, until when the sign-in now in use lasts: a saved
+    account brings its old end back with it."""
+    if end := login_end(live_login()):
+        now = time.time()
+        print(f"its sign-in {_end_text(end, now)}"
+              + (f"; `claude-agents auth {name} force` renews it"
+                 if end - now < LOGIN_SHORT_S else ""))
+
+
 def _auth(cfg: Config, args) -> list | None:
     if args.name is None:
         live, saved = live_account(), saved_accounts()
         cur = next((n for n, a in saved.items() if live and _uuid(a) == _uuid(live)), None)
         print(f"in use: {cur or ('(not saved)' if live else '(not logged in)')}")
         print("saved: " + (", ".join(saved) or "(none)"))
+        now = time.time()
+        if end := login_end(live_login()):
+            print(f"the sign-in in use {_end_text(end, now)}")
+        for n, a in saved.items():
+            if n != cur and (end := login_end(a.get("claudeAiOauth"))):
+                print(f"{n}'s saved sign-in {_end_text(end, now)}")
         return
     name = args.name.lower()
     if not ACCOUNT_RE.fullmatch(name):
@@ -2007,6 +2045,14 @@ def _auth(cfg: Config, args) -> list | None:
     agents = [a for a in list_agents(cfg.root) if not a.meta.get("stopped")]
     # Only those this switch starts again: `settle` watches no others.
     adopt = {a.sid for a in agents} if action == "adopt" else set()
+    if action is None and _nothing_to_switch(name, agents):
+        save_live()
+        end = login_end(live_login())
+        print(f"{name} is already in use, by every agent; nothing stopped, nothing changed")
+        if end:
+            print(f"its sign-in {_end_text(end, time.time())}")
+        print(f"to renew its sign-in: `claude-agents auth {name} force`")
+        return None
     agents_ok, cleared, prev = True, False, None
     mark_switching(True)
     for a in agents:
@@ -2023,6 +2069,7 @@ def _auth(cfg: Config, args) -> list | None:
             else:
                 put_live(saved[name])
                 print(f"switched to {name}")
+            _say_end(name)
             _move_all(cfg, name, adopt)
             return agents
         prev = save_live()
@@ -2042,6 +2089,7 @@ def _auth(cfg: Config, args) -> list | None:
         _write_600(account_file(name), live)
         cleared = False
         print(f"logged in and saved as {name}")
+        _say_end(name)
         _move_all(cfg, name, adopt)
     finally:
         # However it ended (Ctrl-C included), never resume the agents logged
@@ -2390,9 +2438,10 @@ def switch_kind(done: str | None, text: str | None, copied: bool = False) -> str
 
 
 LAST_SWITCH_FILE = "last-switch.json"
+ACCOUNT_SWITCH = "account switch"
 
 
-def report_switch(cfg: Config, kinds: list, ok: bool, what: str = "account switch") -> None:
+def report_switch(cfg: Config, kinds: list, ok: bool, what: str = ACCOUNT_SWITCH) -> None:
     """Record a switch's outcome in the state directory (`list` shows it)
     and send it through AGENTS_ALERT_CMD as event `switch`: one line when
     every agent came back, else one per agent. Fixed words only."""
@@ -2405,6 +2454,8 @@ def report_switch(cfg: Config, kinds: list, ok: bool, what: str = "account switc
     except OSError as exc:
         log(f"couldn't record the switch: {exc}")
     head = f"{what} on {cfg.host} at {at}: {back} of {len(kinds)} back"
+    if what == ACCOUNT_SWITCH and (end := login_end(live_login())):
+        head += f"; the sign-in now in use {_end_text(end, time.time())}"
     if ok:
         send_alert(cfg, None, "switch", head)
     else:
@@ -2515,6 +2566,110 @@ def _auth_delete(cfg: Config, name: str) -> None:
         return
     dropped = forget_moves(uid) if uid else 0
     print(f"deleted {name}" + (f" and {dropped} approved account move(s)" if dropped else ""))
+
+
+# --- the end of the sign-in ------------------------------------------------------------
+#
+# A Claude sign-in ends about a month after it was made, whatever the agents do,
+# and only a person can make a new one. The live login's file has the end as
+# refreshTokenExpiresAt (milliseconds; `claude auth status` prints the same as
+# loginExpiresAt). Agents may go on for some hours past it, until the access
+# token (expiresAt) lapses too, and then all stop at once. So the supervisor
+# says it ahead, LOGIN_STAGES before the end. Nothing from the file but these
+# two times is ever logged or alerted, and never which account it is.
+
+LOGIN_STAGES = (7 * 86400.0, 2 * 86400.0, 0.0)
+LOGIN_SHORT_S = 14 * 86400.0  # a sign-in with less left than this after a switch: say how to renew
+LOGIN_FILE = "login-end.json"
+LOGIN_RETRY_S = 300.0  # after an alert that failed
+
+
+def live_login() -> dict:
+    """The live login's own part of its file, or {} when not signed in."""
+    oauth = read_json(_live_files()[1]).get("claudeAiOauth")
+    return oauth if isinstance(oauth, dict) and oauth.get("refreshToken") else {}
+
+
+def _ms(value) -> float | None:
+    """A time in milliseconds as unix seconds, or None if it isn't one."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < 1e14:
+        return value / 1000
+    return None
+
+
+def login_end(oauth) -> float | None:
+    """When a login (its claudeAiOauth part) ends, unix seconds, or None if
+    it doesn't say (an older Claude Code)."""
+    return _ms(oauth.get("refreshTokenExpiresAt")) if isinstance(oauth, dict) else None
+
+
+def signed_out(now: float | None = None) -> bool:
+    """Whether no agent can reach Claude with the live login: both its end
+    and its access token's are past. With no login in the file this can't
+    tell (it may be kept elsewhere), so it says False."""
+    now = time.time() if now is None else now
+    oauth = live_login()
+    end, access = login_end(oauth), _ms(oauth.get("expiresAt"))
+    return end is not None and end <= now and (access is None or access <= now)
+
+
+def _end_text(end: float, now: float) -> str:
+    left = end - now
+    if left <= 0:
+        return f"ended {_clock_text(end)}"
+    n, unit = (int(left // 86400), "day") if left >= 86400 else (int(left // 3600), "hour")
+    return (f"ends {_clock_text(end)}, in "
+            + (f"{n} {unit}{'' if n == 1 else 's'}" if n else "less than an hour"))
+
+
+class LoginWatch:
+    """Alerts, event `sign-in`, as the live sign-in nears its end: once at
+    each of LOGIN_STAGES. What was said is kept in the state directory, so
+    a restart of the supervisor doesn't say it again."""
+
+    def __init__(self, cfg: Config, clock=time.time) -> None:
+        self.cfg = cfg
+        self.clock = clock
+        self.not_before = 0.0
+        self.no_end_logged = False
+
+    def check(self) -> None:
+        now = self.clock()
+        oauth, uid = live_login(), live_uuid()
+        if not oauth or not uid:
+            return
+        end = login_end(oauth)
+        if end is None:
+            if not self.no_end_logged:
+                self.no_end_logged = True
+                log("the live sign-in doesn't say when it ends; no warning ahead of it")
+            return
+        stage = sum(1 for left in LOGIN_STAGES if end - now <= left)
+        path = state_dir() / LOGIN_FILE
+        said = read_json(path)
+        before = said.get("stage") if said.get("account") == uid else 0
+        before = before if isinstance(before, int) else 0
+        if stage == before or now < self.not_before:
+            return
+        if stage > before:
+            text = (f"{self.cfg.host}: the Claude sign-in in use {_end_text(end, now)}. "
+                    + ("Every agent here stops when it ends"
+                       if stage < len(LOGIN_STAGES) else
+                       "Every agent here stops within hours, if it hasn't already")
+                    + "; only a person can renew it, at a terminal on this host: "
+                    "`claude-agents auth NAME force`, NAME being the account in use "
+                    "(`claude-agents auth` shows it).")
+            if self.cfg.alert_cmd and not send_alert(self.cfg, None, SIGN_IN, text):
+                self.not_before = now + LOGIN_RETRY_S
+                return
+            log(f"the sign-in in use {_end_text(end, now)}"
+                + ("; alert sent" if self.cfg.alert_cmd else ""))
+        try:
+            state_dir().mkdir(parents=True, exist_ok=True)
+            _write_600(path, {"account": uid, "stage": stage})
+        except OSError as exc:
+            self.not_before = now + LOGIN_RETRY_S
+            log(f"couldn't record the sign-in warning: {exc}")
 
 
 # --- account usage ---------------------------------------------------------------------
