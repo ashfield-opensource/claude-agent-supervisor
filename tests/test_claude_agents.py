@@ -2932,6 +2932,16 @@ def test_the_first_signed_out_agent_alerts_and_isnt_a_limit(home: Path, monkeypa
     assert alerts.sent[1:] == [("sign-in", "Builder on host1 is past its sign-in")]
 
 
+def test_the_event_names_what_the_agent_is_stuck_at_now(home: Path, monkeypatch) -> None:
+    sup, agent, alerts = _watcher(home, monkeypatch)
+    for kind in ("sign-in", "usage-limit", "sign-in", None):
+        sup._limit(agent, kind)
+    assert alerts.sent == [("sign-in", "Builder on host1 is stuck: sign-in"),
+                           ("limit", "Builder on host1 is stuck: usage-limit"),
+                           ("sign-in", "Builder on host1 is stuck: sign-in"),
+                           ("sign-in", "Builder on host1 is past its sign-in")]
+
+
 def test_a_failed_limit_alert_is_sent_again(home: Path, monkeypatch) -> None:
     sup, agent, alerts = _watcher(home, monkeypatch, ok=False)
     sup._limit(agent, "spend-limit")
@@ -3509,6 +3519,19 @@ def test_a_switch_of_account_starts_the_marks_afresh(tmp_path: Path, monkeypatch
     assert _pushed(op)[-1]["state"] == 0
 
 
+def test_a_switch_of_account_forgets_the_readings(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    _login(tmp_path, "uuid-a", "tok")
+    for n in range(13):
+        usage["windows"] = _w((60.0 + n, None))
+        _tick(w, clock)
+    assert len(w.readings["five_hour"]) == 13
+    _login(tmp_path, "uuid-b", "tok")
+    usage["windows"] = _w((90.0, None))  # higher, so it doesn't look like a reset
+    _tick(w, clock)
+    assert [used for _, used in w.readings["five_hour"]] == [90.0]
+
+
 def test_a_flat_first_hour_doesnt_hold_near(tmp_path: Path, monkeypatch) -> None:
     w, op, clock, usage = _pusher(tmp_path, monkeypatch)
     resets = clock.now + 5 * 3600
@@ -3572,6 +3595,33 @@ def test_one_models_limit_is_told_from_the_accounts(line: str, kind: str) -> Non
 def test_a_model_limit_quoted_in_a_reply_doesnt_count() -> None:
     screen = "⏺ It said that your Fable limit resets 4am (UTC).\n\n> \n"
     assert ca.limit_kind(screen) is None
+
+
+def test_a_reply_that_begins_like_a_model_limit_doesnt_count() -> None:
+    reply = "⏺ Your Opus limit resets 4am (UTC), so the builds can go on then.\n\n> \n"
+    assert ca.limit_kind(reply) is None
+    assert ca.limit_kind("⏺ Working on it.\n" + reply) is None
+    # The account's own notice, further up, still says what it says.
+    assert ca.limit_kind("  ⎿  Org spend limit reached\n⏺ One.\n⏺ Two.\n" + reply) == "spend-limit"
+
+
+def test_a_model_limit_counts_below_a_notice_that_wraps() -> None:
+    assert ca.limit_kind("  ⎿  You've hit your org's monthly spend limit\n     for now\n"
+                         "     Your Fable limit resets 4am (UTC).\n\n> \n"
+                         ) == "model-limit, resets 04:00Z"
+
+
+def test_an_agent_that_is_removed_doesnt_count_as_able_to_go_on(home: Path, monkeypatch) -> None:
+    sup, agent, _ = _watcher(home, monkeypatch)
+    sup.limits = {agent.sid: "model-limit"}
+    sup.running = {agent.sid, "00000000-0000-4000-8000-000000000000"}
+    assert sup._host_at_limit() is False
+    monkeypatch.setattr(ca, "pane", lambda sid: None)
+    monkeypatch.setattr(ca, "live_session", lambda pid: {})
+    monkeypatch.setattr(ca, "start", lambda *a, **k: None)
+    monkeypatch.setattr(sup.usage_watch, "check", lambda *a, **k: None)
+    sup.tick()
+    assert "00000000-0000-4000-8000-000000000000" not in sup.running
 
 
 def test_a_models_limit_is_the_hosts_only_when_nobody_can_go_on(home: Path,
