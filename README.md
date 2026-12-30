@@ -276,7 +276,11 @@ gets a new one:
 - With a refused, broken or missing file the agent starts without its rules,
   and the supervisor logs why and alerts (event `settings`). An ID that no agent
   has is logged when the supervisor starts.
-- It's read when the agent starts, so a change applies from its next start.
+- It's read when the agent starts, so a change applies from its next start. To
+  withdraw a rule at once, change the file and run `claude-agents restart AGENT`.
+- An agent that goes on from a copy of its conversation (event
+  `session-copied`) has a new session ID and starts without its rules: put the
+  new ID in the setting.
 - **It widens what that agent may do without asking.** Keep the file in a
   repository where a change needs approval, and have the reviewed version
   copied to the machine; the supervisor doesn't check where it came from. An
