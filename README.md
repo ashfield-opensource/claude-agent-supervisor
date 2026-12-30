@@ -137,7 +137,7 @@ dialog with `claude-agents attach AGENT`.
 line per agent. Each outcome is one of a fixed set of words, never screen
 text: `back`, `back, on a copy`, `stuck: account-dialog`, `stuck:
 confirmation`, `stuck: feedback-draft`, `stuck: spend-limit`, `stuck:
-usage-limit`, `stuck: sign-in`, `stuck: dialog`, `stuck:
+usage-limit`, `stuck: model-limit` (with its reset), `stuck: sign-in`, `stuck: dialog`, `stuck:
 unread-account-dialog`, `stuck: no-remote-control`, `stuck: not-running`,
 `stopped: no-choice`, `stopped: cursor` or `stopped: copy-failed`. So the
 alert can go to whoever looks after the supervisor without carrying the
@@ -209,7 +209,10 @@ the organisation's spend limit or a usage window stops it. The supervisor
 reads the last 30 lines above each running agent's prompt for that notice
 and, at each change, runs the same command (`$ALERT_EVENT` `limit`) with
 fixed words: `NAME on HOST is stuck: spend-limit` (or `usage-limit`), and
-`NAME on HOST is past its spend-limit` when it has gone. A spend limit isn't
+`NAME on HOST is past its spend-limit` when it has gone. One model's own
+limit ("Your Fable limit resets …") is `model-limit, resets 04:00Z`: it stops
+only agents on that model, so it counts for the push only when no other agent
+on the host can go on. A spend limit isn't
 one of the account's usage windows, so while any agent shows one the usage
 push (below) reports state 2.
 

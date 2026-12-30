@@ -3541,3 +3541,72 @@ def test_a_lapsed_token_after_a_switch_isnt_the_old_accounts_usage(tmp_path: Pat
     usage["windows"] = ca.TOKEN_EXPIRED
     _tick(w, clock)
     assert [p["state"] for p in _pushed(op)] == [1, 3] and w.near_from == {}
+
+
+# --- one model's own limit ----------------------------------------------------------------
+
+
+def _model_screen(line: str) -> str:
+    return ("⏺ Working on it.\n  ⎿  You've hit your org's monthly spend limit\n"
+            f"     {line}\n\n" + "─" * 40 + "\n> \n" + "─" * 40 + "\n  ? for shortcuts\n")
+
+
+@pytest.mark.parametrize("line,kind", [
+    ("Your Fable limit resets 4am (UTC). /model to switch models.",
+     "model-limit, resets 04:00Z"),
+    ("Your Fable limit resets Dec 21, 10pm (UTC). /model to switch models.",
+     "model-limit, resets 12-21 22:00Z"),
+    ("Your Opus 5.6 limit resets 12:30am (UTC).", "model-limit, resets 00:30Z"),
+    ("Your Fable limit resets 12pm (UTC).", "model-limit, resets 12:00Z"),
+    ("Your Fable limit resets 4am (Europe/London).", "model-limit"),
+    ("Your Fable limit resets 44am (UTC).", "model-limit"),
+    ("Your Fable limit resets Foo 3, 4am (UTC).", "model-limit"),
+    ("Your weekly limit resets 4am (UTC).", "spend-limit"),
+    ("Your Newmodel limit resets 4am (UTC).", "spend-limit"),
+])
+def test_one_models_limit_is_told_from_the_accounts(line: str, kind: str) -> None:
+    assert ca.limit_kind(_model_screen(line)) == kind
+    assert ca.switch_kind(None, _model_screen(line)) == f"stuck: {kind}"
+
+
+def test_a_model_limit_quoted_in_a_reply_doesnt_count() -> None:
+    screen = "⏺ It said that your Fable limit resets 4am (UTC).\n\n> \n"
+    assert ca.limit_kind(screen) is None
+
+
+def test_a_models_limit_is_the_hosts_only_when_nobody_can_go_on(home: Path,
+                                                                monkeypatch) -> None:
+    sup, agent, alerts = _watcher(home, monkeypatch)
+    other = ca.create(sup.cfg, "Reader")
+    monkeypatch.setattr(ca, "pane", lambda sid: ca.Pane(False, 1, ""))
+    fable = _model_screen("Your Fable limit resets 4am (UTC). /model to switch models.")
+    shown = {agent.sid: fable, other.sid: "> \n"}
+    monkeypatch.setattr(ca, "screen", lambda sid: shown[sid])
+    monkeypatch.setattr(ca, "live_session", lambda pid: {})
+    seen = []
+    monkeypatch.setattr(sup.usage_watch, "check",
+                        lambda agents, at_limit=False: seen.append(at_limit))
+    for name in ("_account_dialog", "_close_rc_panel", "_follow"):
+        monkeypatch.setattr(sup, name, lambda *a, **k: False)
+
+    def says() -> bool:  # what the push is told once the screens were read
+        sup.tick()
+        sup.tick()
+        return seen[-1]
+
+    assert says() is False  # the other one goes on
+    assert alerts.sent == [("limit", "Builder on host1 is stuck: model-limit, resets 04:00Z")]
+    shown[other.sid] = fable
+    assert says() is True
+    shown[other.sid] = SIGNED_OUT
+    assert says() is True
+    shown[other.sid] = "> \n"
+    assert says() is False
+    other.update(stopped=True)  # stopped by request: it doesn't go on either
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
+    assert says() is True
+    shown[agent.sid] = "> \n"
+    assert says() is False
+    assert ("limit", "Builder on host1 is past its model-limit") in alerts.sent
+    shown[agent.sid] = SPEND
+    assert says() is True
