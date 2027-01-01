@@ -3405,16 +3405,10 @@ def _auth_login(cfg: Config, name: str) -> None:
 # with no rate yet, or a flat one, the mark is AGENTS_USAGE_ALERT_AT. So a
 # slow window warns later than 90%, never earlier.
 #
-# For the weekly window that is too late: only a person can switch the account,
-# and three hours can all fall in the night. So it is also "near" from
-# WEEK_NEAR_AT (85%) on while its average rate since it began wouldn't last
-# until its reset, that is, while the percent used is at least the share of the
-# seven days gone by. With no reset in the reply, only the first rule holds.
-#
 # A window that is "near" stays so until its percentage falls (a reset) or the
-# live account changes, once its rate is known (or by the weekly rule). Otherwise the warning ends itself: the agents pause, the
-# rate falls, the mark rises above the level, and "ok" reads as "there is room
-# again" although nothing was given back.
+# live account changes, once its rate is known. Otherwise the warning ends
+# itself: the agents pause, the rate falls, the mark rises above the level,
+# and "ok" reads as "there is room again" although nothing was given back.
 #
 # With AGENTS_USAGE_PUSH_URL, each read's outcome is also POSTed there as
 # {"generated": <unix seconds>, "state": N}: 0 ok, 1 at AGENTS_USAGE_ALERT_AT
@@ -3460,7 +3454,6 @@ RATE_LEAD_S = 3 * 3600.0
 RATE_KEEP_S = 24 * 3600.0
 RATE_MIN_SPAN_S = 3600.0
 WEEK_S = 7 * 86400.0
-WEEK_NEAR_AT = 85.0
 PUSH_TOKEN_RE = re.compile(r"[0-9a-f]{64}")
 # The usage reply's windows, by what they mean for the agents' work.
 PLAN_WINDOWS = {"five_hour": "its 5-hour window", "seven_day": "its weekly window (all models)"}
@@ -3598,15 +3591,6 @@ def near_mark(alert_at: float, readings: list[tuple[float, float]] | None = None
     if t1 - t0 < RATE_MIN_SPAN_S or p1 <= p0:
         return alert_at
     return max(alert_at, 100.0 - (p1 - p0) / (t1 - t0) * RATE_LEAD_S)
-
-
-def week_mark(resets: float | None, now: float) -> float | None:
-    """The level from which the weekly window's average rate won't last until
-    its reset, WEEK_NEAR_AT at least; None when the reset isn't known or
-    isn't within the coming week."""
-    if resets is None or not 0 < resets - now <= WEEK_S:
-        return None
-    return max(WEEK_NEAR_AT, 100.0 * (1 - (resets - now) / WEEK_S))
 
 
 def assess_usage(windows: list[Window] | None, alert_at: float,
@@ -4204,16 +4188,12 @@ class UsageWatch:
             kept.append((now, w.used))
             self.readings[w.name] = kept
             mark = near_mark(self.cfg.alert_at, kept)
-            week = week_mark(w.resets, now) if w.name == "seven_day" else None
-            if week is not None:
-                mark = min(mark, week)
             mark = min(mark, self.near_from.get(w.name, mark))
-            # Held only on the weekly rule or on a rate that was seen: while the
-            # rate is unknown or flat the mark is AGENTS_USAGE_ALERT_AT alone,
-            # and holding on that would keep a slow window "near" after each
-            # start until its reset.
+            # Held only on a rate that was seen: while it is unknown or flat the
+            # mark is AGENTS_USAGE_ALERT_AT alone, and holding on that would
+            # keep a slow window "near" after each start until its reset.
             seen = now - kept[0][0] >= RATE_MIN_SPAN_S and w.used > kept[0][1]
-            if w.used >= mark and (seen or mark == week):
+            if w.used >= mark and seen:
                 self.near_from.setdefault(w.name, w.used)
             marks[w.name] = mark
         return marks

@@ -420,8 +420,7 @@ in the log and no more. When one that counts reaches `AGENTS_USAGE_ALERT_AT`
 percent (default 90), or, for a window rising slowly, the
 higher level that still leaves 3 hours at its rate (from the first to the
 last read of it over the past day, once they span an hour; a window that
-fell starts again), or, for the weekly window, from 85% on while its average
-rate since it began wouldn't last until its reset, it alerts once through `AGENTS_ALERT_CMD` (`usage-high`, with
+fell starts again), it alerts once through `AGENTS_ALERT_CMD` (`usage-high`, with
 `$ALERT_AGENT` empty), naming the account in use, when its window resets,
 and each listed account with what it knows of it: in use, used up until a
 time (an account it saw at the mark while in use, until its window resets;
