@@ -484,7 +484,8 @@ a log line. If the supervisor is stopped during a change, it lets the swap
 of the login finish first. Until a saved login has been shown to work after
 days unused, try it on one host only; `trials/switch-back.sh` tests that for
 some hours, in a scratch `HOME` on encrypted storage (it deletes the scratch
-`HOME`, both logins with it, when it ends). Unset: off.
+`HOME`, both logins with it, when it ends), and `trials/saved-sign-in.py run
+NAME` for a saved login that has lain unused, with no new one. Unset: off.
 
 **Pushing the usage state.** With `AGENTS_USAGE_PUSH_URL` (an `https://`
 URL; any other turns it off with a log line), each usage read, every 5
