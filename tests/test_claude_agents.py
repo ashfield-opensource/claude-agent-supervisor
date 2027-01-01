@@ -1329,6 +1329,70 @@ def test_auth_logs_in_a_new_account_and_saves_it(auth_home: Path, monkeypatch, c
     assert ca.read_json(ca.account_file("third"))["claudeAiOauth"]["refreshToken"] == "tok-c"
 
 
+def test_a_first_login_where_claude_code_never_ran(auth_home: Path, monkeypatch) -> None:
+    assert not ca.claude_home().exists()
+
+    def login(argv, **kw):
+        assert ca.claude_home().stat().st_mode & 0o777 == 0o700
+        _login(auth_home, "uuid-a", "tok-a")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(ca.subprocess, "run", login)
+    ca.cmd_auth(_cfg(auth_home, claude="claude"), _args(name="first"))
+    assert list(ca.saved_accounts()) == ["first"]
+
+
+FAKE_CLAUDE = """#!/usr/bin/env python3
+import json, os, sys, time
+home = os.environ["HOME"]
+assert home.endswith("/switch-back-trial")
+if sys.argv[1:] == ["auth", "login"]:
+    with open(home + "/logins", "a+") as f:
+        f.write("x")
+    n = os.path.getsize(home + "/logins")
+    for path, data in ((".claude/.credentials.json", {"claudeAiOauth": {
+            "refreshToken": "made-up", "accountUuid": "id-%d" % n,
+            "expiresAt": (time.time() + LIFE) * 1000}}),
+            (".claude.json", {"oauthAccount": {"accountUuid": "id-%d" % n}})):
+        with open(os.path.join(home, path), "w") as f:
+            json.dump(data, f)
+elif sys.argv[1] == "-p":
+    print("ok")
+"""
+
+
+@pytest.mark.parametrize(("life", "code", "last"), [
+    (-5, 0, "PASS"), (3600, 3, "INCONCLUSIVE: trial-a's access token isn't expired yet")])
+def test_the_switch_back_trial_from_an_empty_home(tmp_path: Path, life, code, last) -> None:
+    """trials/switch-back.sh with a made-up claude and no waiting: a person's
+    two sign-ins shouldn't be spent on a script that stops by itself."""
+    home, bin_ = tmp_path / "switch-back-trial", tmp_path / "bin"
+    home.mkdir()
+    bin_.mkdir()
+    for name, text in (("claude", FAKE_CLAUDE.replace("LIFE", str(life))),
+                       ("sleep", "#!/bin/sh\n")):
+        (bin_ / name).write_text(text)
+        (bin_ / name).chmod(0o755)
+    env = dict(os.environ, HOME=str(home), PATH=f"{bin_}:{os.environ['PATH']}")
+    script = str(Path(__file__).parents[1] / "trials/switch-back.sh")
+    ours, theirs = os.openpty()  # `auth` logs in at a terminal only
+    try:
+        r = subprocess.run(["sh", script, "setup"], env=env, stdin=theirs,
+                           capture_output=True, text=True, timeout=60)
+    finally:
+        os.close(ours)
+        os.close(theirs)
+    assert r.returncode == 0, r.stderr
+    assert "saved: trial-a, trial-b" in r.stdout
+    r = subprocess.run(["sh", script, "run", "2"], env=env, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == code, r.stdout + r.stderr
+    said = r.stdout.splitlines()
+    assert last in said[-2]
+    assert said[-1] == "deleted the scratch HOME and both logins"
+    assert not home.exists()
+
+
 def test_a_failed_login_puts_the_previous_account_back(auth_home: Path, monkeypatch) -> None:
     cfg = _cfg(auth_home, claude="claude")
     _login(auth_home, "uuid-a", "tok-a")

@@ -2112,6 +2112,8 @@ def clear_live() -> None:
     conf, cred = read_json(conf_p), read_json(cred_p)
     conf.pop("oauthAccount", None)
     cred.pop("claudeAiOauth", None)
+    # Claude Code makes it at its first start, which may be this login.
+    claude_home().mkdir(mode=0o700, parents=True, exist_ok=True)
     _write_600(cred_p, cred)
     _write_600(conf_p, conf)
 
