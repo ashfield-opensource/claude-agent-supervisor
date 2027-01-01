@@ -86,7 +86,7 @@ claude-agents retire AGENT                  stop it and move it to AGENTS_ROOT/.
 claude-agents revive AGENT                  move it back; it resumes where it left off
 claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--dry-run] [--replace]
                                             take over a session running elsewhere
-claude-agents auth [NAME [force|adopt|delete]]  the Claude account in use; switch every agent
+claude-agents auth [NAME [force|adopt|login|delete]]  the Claude account in use; switch every agent
                                             to saved account NAME, or log in and save it;
                                             force: log in afresh; delete: forget NAME;
                                             adopt: also move agents whose last account
@@ -332,6 +332,9 @@ was signed in as somebody else), if there was one. The agents stop for as
 long as it takes, as in a switch.
 Without `force`, naming the account in use renews nothing, so when every agent
 already runs under it `auth` says so and stops none of them.
+`claude-agents auth NAME login` signs in to a saved account again without
+moving any agent (see "Proving a saved sign-in" below).
+
 `claude-agents auth NAME delete` deletes NAME's saved login, switching
 nothing; it refuses the account in use, and also drops the moves approved
 for NAME (below) unless a `claude` runs, which rewrites that file itself.
@@ -481,11 +484,39 @@ Each change is alerted (`rotate`). These alerts name no account; the host's
 log names them, and says which were passed over and why. The list may hold
 login emails. A name that can't be an account's turns it off at start, with
 a log line. If the supervisor is stopped during a change, it lets the swap
-of the login finish first. Until a saved login has been shown to work after
-days unused, try it on one host only; `trials/switch-back.sh` tests that for
-some hours, in a scratch `HOME` on encrypted storage (it deletes the scratch
-`HOME`, both logins with it, when it ends), and `trials/saved-sign-in.py run
-NAME` for a saved login that has lain unused, with no new one. Unset: off.
+of the login finish first. It needs `AGENTS_ENCRYPTED_HOME=yes` (below), and
+is off without it. Unset: off.
+
+**Proving a saved sign-in.** A saved sign-in can be dead although its end is
+still ahead, and only Claude Code can tell. With `AGENTS_ENCRYPTED_HOME=yes`
+in the config file, which says that the home is on encrypted storage:
+
+- **Before a change stops any agent,** `auth NAME` proves NAME's saved
+  sign-in. If it's dead, nothing is stopped or changed, and it exits 76; the
+  supervisor's own change then takes the next account on its list. If it
+  can't be told (no network, no answer within two minutes), a change by
+  itself does nothing either (exit 77) and passes that account over for half
+  an hour; a person's goes on, and says so.
+- **Once a day** the supervisor proves every account of `AGENTS_ROTATE` that
+  isn't in use (`claude-agents prove`, its output in `rotate.log`). A dead
+  one is alerted once (`saved-sign-in`, without its name), and
+  `claude-agents auth` shows which it is.
+- **`claude-agents auth NAME login`** signs in to a saved account again, at a
+  terminal. No agent is moved, and the saved sign-in is replaced only by a
+  whole one of the same account.
+
+*How:* the sign-in is copied into `~/.claude-agents-sign-in` (mode 700, its
+files 600), marked as expired so that Claude Code has to renew it, and Claude
+Code is asked for one word there, without tools, plugins, hooks or MCP
+servers. What counts is the renewal, not the answer. The renewed sign-in goes
+back into the saved file and the folder is deleted. **Leave that folder out of
+any backup of the home.** After a kill or a power cut the supervisor's next
+start puts the sign-in back, if it's whole, of the same account and newer than
+the saved one; if that isn't certain it leaves both alone and alerts
+(`saved-sign-in`, once), and `auth NAME` for that account changes nothing
+until it's settled. Stopping the supervisor ends a proof and waits until the
+sign-in is back. Don't open the files in the folder: once the sign-in is
+given up, delete it, the same day, and log in again.
 
 **Pushing the usage state.** With `AGENTS_USAGE_PUSH_URL` (an `https://`
 URL; any other turns it off with a log line), each usage read, every 5

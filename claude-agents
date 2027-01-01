@@ -38,7 +38,7 @@ Commands take an agent's name, its session ID, or an unambiguous ID prefix::
     claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--replace]
                                             take over a session running elsewhere
     claude-agents recover                   answer account dialogs a switch left behind
-    claude-agents auth [NAME [force|adopt|delete]]
+    claude-agents auth [NAME [force|adopt|login|delete]]
                                             the Claude account in use; switch to NAME,
                                             or log in by hand and save it as NAME;
                                             then check every agent comes back
@@ -58,6 +58,7 @@ import argparse
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -145,6 +146,10 @@ class Config:
     rotate: list[str] = field(default_factory=list)
     # AGENTS_ROTATE_MIN_MINUTES: the least time between any switch and the next by itself.
     rotate_min_s: float = 3600.0
+    # AGENTS_ENCRYPTED_HOME: whether the home is on encrypted storage, as far as the host's
+    # owner says. Without it no saved sign-in is copied, so none is proved, and no account is
+    # changed by itself.
+    encrypted_home: bool = False
     # AGENTS_AGENT_SETTINGS: auto-mode rules of one agent's own, session ID -> file.
     agent_settings: dict[str, Path] = field(default_factory=dict)
 
@@ -235,6 +240,7 @@ def load_config(path: Path | None = None) -> Config:
                              or _home() / ".config/claude-agents/usage-push.token").expanduser(),
         rotate=[a.lower() for a in own.get("AGENTS_ROTATE", "").replace(",", " ").split()],
         rotate_min_s=60 * _minutes_setting(own.get("AGENTS_ROTATE_MIN_MINUTES", "60")),
+        encrypted_home=own.get("AGENTS_ENCRYPTED_HOME", "").strip().lower() == "yes",
         agent_settings=_agent_settings(own.get("AGENTS_AGENT_SETTINGS", "")),
     )
 
@@ -1936,6 +1942,8 @@ def _write_600(path: Path, data: dict) -> None:
         with os.fdopen(fd, "w") as f:
             json.dump(data, f, indent=2)
             f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())  # whole after a power cut too
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -2126,7 +2134,7 @@ def other_claudes(cfg: Config) -> list[int]:
 
 
 def cmd_auth(cfg: Config, args) -> None:
-    """`auth`: list, switch, force or delete."""
+    """`auth`: list, switch, force, login or delete."""
     if args.name is None:
         _auth(cfg, args)
         return
@@ -2212,7 +2220,12 @@ def _auth(cfg: Config, args) -> list | None:
         if end := login_end(live_login()):
             print(f"the sign-in in use {_end_text(end, now)}")
         for n, a in saved.items():
-            if n != cur and (end := login_end(a.get("claudeAiOauth"))):
+            if n == cur:
+                continue
+            if is_dead(n, a):
+                print(f"{n}'s saved sign-in no longer works; log in again: "
+                      f"`claude-agents auth {n} login`")
+            elif end := login_end(a.get("claudeAiOauth")):
                 print(f"{n}'s saved sign-in {_end_text(end, now)}")
         return
     name = args.name.lower()
@@ -2222,6 +2235,8 @@ def _auth(cfg: Config, args) -> list | None:
     action = getattr(args, "action", None)
     if action == "delete":
         return _auth_delete(cfg, name)
+    if action == "login":
+        return _auth_login(cfg, name)
     if (name not in saved_accounts() or action in ("force", "reauth")) and not sys.stdin.isatty():
         # No login prompt from a process nobody sees (the supervisor's own
         # switch has no terminal), and no agent stopped for it.
@@ -2238,6 +2253,8 @@ def _auth(cfg: Config, args) -> list | None:
             print(f"its sign-in {_end_text(end, time.time())}")
         print("to renew its sign-in: `claude-agents reauth`")
         return None
+    if action in (None, "adopt") and _uuid(saved_accounts().get(name, {})) != live_uuid():
+        _prove_first(cfg, name)
     agents_ok, cleared, prev = True, False, None
     mark_switching(True)
     for a in agents:
@@ -2963,6 +2980,402 @@ class LoginWatch:
             log(f"couldn't record the sign-in warning: {exc}")
 
 
+# --- proving a saved sign-in ------------------------------------------------------------
+#
+# A saved sign-in can be dead although its end is still ahead (#85), and only
+# Claude Code can tell. So it is tried before any agent is stopped for it, and
+# once a day for the accounts of AGENTS_ROTATE that aren't in use: a copy goes
+# into a scratch home, marked as expired so that Claude Code has to renew it,
+# and the renewed one goes back into the saved file. A renewal ends the old
+# refresh token, so it goes back however the proof ends, or else at the next
+# start; but only if whole, of the same account and newer, and never over a
+# sign-in saved meanwhile. All of it happens under the lock of `one_change`.
+#
+# What is printed here is fixed sentences: no token, no account name, nothing
+# Claude Code says, no text of a file, in an error either.
+
+SCRATCH_HOME = ".claude-agents-sign-in"  # in the home; README names it, for backups
+PROVE_S = 120.0  # how long Claude Code gets
+PROVE_GRACE_S = 10.0  # and then to end, before it is killed
+PROVE_EVERY_S = 86400.0
+PROVE_RETRY_S = 300.0  # after a proof that didn't get to its end
+PROVE_LATER_S = 1800.0  # an account that couldn't be proved is passed over this long
+PROVED_FILE = "proved.json"
+EXIT_DEAD = 76  # the saved sign-in no longer works; nothing was changed
+EXIT_UNPROVED = 77  # it couldn't be told whether it does; nothing was changed
+# How the supervisor ends a proof when it stops: once the sign-in is back. At
+# any other time `auth` and `prove` ignore it, so a switch is never cut short.
+STOP_PROOF = signal.SIGUSR1
+PROOF_STOPPED = (128 + STOP_PROOF, -STOP_PROOF)  # exit codes: nothing was changed
+# `--bare` would never read a saved sign-in. Only settings and plugins managed
+# by the host's administrator still apply with these.
+PROVE_ARGS = ["-p", "--safe-mode", "--tools", "", "--strict-mcp-config",
+              "--no-session-persistence", "Reply with the word ok."]
+
+
+class Undecided(Exception):
+    """Nothing was written to the saved file. Its text is always our own."""
+
+
+def scratch_home() -> Path:
+    return _home() / SCRATCH_HOME
+
+
+def _scratch_login() -> Path:
+    return scratch_home() / ".claude/.credentials.json"
+
+
+def _digest(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def whole_login(login) -> bool:
+    """Whether a claudeAiOauth part has the fields a sign-in needs."""
+    return (isinstance(login, dict)
+            and all(isinstance(login.get(k), str) and login[k]
+                    for k in ("accessToken", "refreshToken"))
+            and _ms(login.get("expiresAt")) is not None
+            and isinstance(login.get("scopes"), list) and bool(login["scopes"]))
+
+
+def _account_id(data: dict) -> str | None:
+    acct = data.get("oauthAccount")
+    uid = acct.get("accountUuid") if isinstance(acct, dict) else None
+    return uid if isinstance(uid, str) and uid else None
+
+
+def _scratch_is_of(login: dict, uid: str | None) -> bool:
+    """Whether the scratch home's sign-in is of account ``uid``. Its own
+    field for that is optional; what Claude Code keeps beside it isn't. No ID
+    found may differ, and one at least must be there."""
+    found = (_account_id(read_json(scratch_home() / ".claude.json")), login.get("accountUuid"))
+    return uid is not None and all(x == uid for x in found if x is not None) and any(found)
+
+
+def _not_in_use(uid: str | None) -> None:
+    """Undecided unless account ``uid`` is known not to be the one in use."""
+    live = live_uuid()
+    if uid is None or (live is None and live_login()):
+        raise Undecided("can't tell whether the account is in use")
+    if uid == live:
+        raise Undecided("the account is the one in use")
+
+
+@contextlib.contextmanager
+def _signals_held() -> typing.Iterator[list]:
+    """Note a signal to end in the list given, and end only afterwards."""
+    got: list = []
+    sigs = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, STOP_PROOF)
+    before = [signal.signal(s, lambda n, _: got.append(n)) for s in sigs]
+    try:
+        yield got
+    finally:
+        for s, h in zip(sigs, before):
+            signal.signal(s, h)
+    if got:
+        sys.exit(128 + got[0])
+
+
+def _scratch_runs() -> bool:
+    """Whether Claude Code runs in the scratch home, an earlier run's too: it
+    could renew the sign-in after it was read."""
+    with open(scratch_home() / "running", "ab") as f:
+        for _ in range(20):
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                time.sleep(0.1)
+    return True
+
+
+def _in_scratch(cfg: Config, args: list[str], got: list, person: bool = False) -> None:
+    """Run Claude Code in the scratch home: for a ``person`` at the terminal
+    until it ends, else with no terminal and for PROVE_S, until a signal came
+    (``got``). Nothing of its group runs on return."""
+    home = scratch_home()
+    claude = shutil.which(cfg.claude) or cfg.claude
+    # Nothing of ours but this: a variable could hold another login.
+    env = {"HOME": str(home), "LANG": "C.UTF-8",
+           "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+           **({"TERM": os.environ.get("TERM", "dumb")} if person else {})}
+    with open(home / "running", "ab") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        null = None if person else subprocess.DEVNULL
+        try:
+            p = subprocess.Popen([claude, *args], env=env, cwd=home, stdin=null, stdout=null,
+                                 stderr=null, start_new_session=not person,
+                                 pass_fds=(held.fileno(),))
+        except OSError:
+            return  # nothing was renewed, which is what the files then say
+        end = time.monotonic() + PROVE_S
+        while p.poll() is None and not got and (person or time.monotonic() < end):
+            time.sleep(0.1)
+        if p.poll() is None:
+            p.terminate()
+            end = time.monotonic() + PROVE_GRACE_S
+            while p.poll() is None and time.monotonic() < end:
+                time.sleep(0.1)
+        if person:
+            p.kill()
+        else:
+            with contextlib.suppress(OSError):
+                os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+
+
+def _fill_scratch(name: str, parts: dict | None) -> None:
+    """Make the scratch home, for saved account ``name``: with its sign-in
+    ``parts``, or with none for a person to log in there."""
+    home = scratch_home()
+    try:
+        home.mkdir(mode=0o700)
+        # First: without it, nothing else was ever in there.
+        _write_600(home / "began.json", {"name": name, "digest": _digest(account_file(name)),
+                                         "login": parts is None})
+        (home / ".claude").mkdir(mode=0o700)
+        if parts is not None:
+            _write_600(home / ".claude.json", {"oauthAccount": parts["oauthAccount"]})
+            _write_600(_scratch_login(),
+                       {"claudeAiOauth": {**parts["claudeAiOauth"], "expiresAt": 1}})
+    except OSError:
+        shutil.rmtree(home, ignore_errors=True)
+        raise Undecided("the scratch home can't be made") from None
+
+
+def settle_scratch() -> str:
+    """Put what the scratch home holds where it belongs, and delete it.
+    "renewed": its sign-in is in the saved file; "dead": Claude Code emptied
+    it, as it does with one it can't renew; "kept": the saved file was written
+    meanwhile, and stays; "other": a person logged in to another account;
+    "same": there is nothing new. Undecided, with the scratch home left as it
+    is, when none of these is certain."""
+    home = scratch_home()
+    began = read_json(home / "began.json")
+    try:
+        if _scratch_runs():
+            raise Undecided("Claude Code still runs in the scratch home")
+        placed = _scratch_login().exists()
+    except OSError:
+        raise Undecided("the scratch home can't be read") from None
+    name, by_person = began.get("name"), began.get("login") is True
+    login = read_json(_scratch_login()).get("claudeAiOauth")
+    if not placed:
+        what = "same"  # it ended before there was a sign-in
+    elif not isinstance(name, str) or not ACCOUNT_RE.fullmatch(name) or "digest" not in began:
+        raise Undecided("the scratch home doesn't say whose it is")
+    else:
+        what = _put_back(name, login, began["digest"], by_person)
+    with contextlib.suppress(OSError):
+        _scratch_login().unlink()  # first: killed after this, nothing is left to settle
+    shutil.rmtree(home, ignore_errors=True)
+    if os.path.lexists(home):
+        raise Undecided("the scratch home can't be deleted")
+    return what
+
+
+def _put_back(name: str, login, digest: str | None, by_person: bool) -> str:
+    path = account_file(name)
+    saved = read_json(path)
+    if digest is None or _digest(path) != digest:
+        return "kept"
+    old, uid = saved.get("claudeAiOauth"), _account_id(saved)
+    old = old if isinstance(old, dict) else {}
+    if isinstance(login, dict) and login.get("refreshToken") == "":
+        return "same" if by_person else "dead"
+    if not whole_login(login):
+        if by_person:
+            return "same"
+        raise Undecided("the sign-in in the scratch home isn't whole")
+    if all(login[k] == old.get(k) for k in ("accessToken", "refreshToken")):
+        return "same"
+    if not _scratch_is_of(login, uid):
+        if by_person:
+            return "other"
+        raise Undecided("the sign-in in the scratch home is another account's")
+    if _ms(login["expiresAt"]) <= (_ms(old.get("expiresAt")) or 0):
+        raise Undecided("the sign-in in the scratch home isn't newer than the saved one")
+    _not_in_use(uid)
+    acct = read_json(scratch_home() / ".claude.json").get("oauthAccount") if by_person else None
+    try:
+        _write_600(path, {"oauthAccount": acct or saved["oauthAccount"], "claudeAiOauth": login})
+    except OSError:
+        raise Undecided("the saved file can't be written") from None
+    return "renewed"
+
+
+def _proofs() -> dict:
+    got = read_json(state_dir() / PROVED_FILE)
+    return {"dead": got["dead"] if isinstance(got.get("dead"), dict) else {},
+            "daily": got["daily"] if isinstance(got.get("daily"), (int, float)) else 0,
+            "left": got["left"] if isinstance(got.get("left"), str) else ""}
+
+
+def _save_proofs(st: dict) -> None:
+    state_dir().mkdir(parents=True, exist_ok=True)
+    _write_600(state_dir() / PROVED_FILE, st)
+
+
+def is_dead(name: str, parts: dict) -> bool:
+    """Whether a proof found account ``name``'s saved sign-in dead, and it is
+    still the one saved."""
+    was = _proofs()["dead"].get(_uuid(parts))
+    return isinstance(was, dict) and was.get("file") == (_digest(account_file(name)) or "")
+
+
+def _note_dead(cfg: Config, name: str, uid: str) -> None:
+    """Keep that it is dead, and alert it once (again after an alert that failed)."""
+    st = _proofs()
+    if is_dead(name, {"oauthAccount": {"accountUuid": uid}}) and st["dead"][uid].get("said"):
+        return
+    said = not cfg.alert_cmd or send_alert(
+            cfg, None, "saved-sign-in",
+            f"{cfg.host}: a saved Claude sign-in no longer works, though its end may be ahead. "
+            "No agent uses it. `claude-agents auth` there shows which one, and `claude-agents "
+            "auth NAME login`, at a terminal, signs in again without moving any agent.")
+    _save_proofs({**st, "dead": {**st["dead"],
+                                 uid: {"file": _digest(account_file(name)), "said": said}}})
+
+
+def settle_leftover() -> None:
+    """Finish what a killed proof or login left, before anything else."""
+    if os.path.lexists(scratch_home()):
+        log(f"a sign-in was left in {scratch_home()}: "
+            + {"renewed": "it is in its saved file now", "kept": "the saved one is newer, and stays",
+               "dead": "it no longer works"}.get(settle_scratch(), "there was nothing new in it"))
+
+
+def prove(cfg: Config, name: str) -> str:
+    """Whether saved account ``name``'s sign-in works: "good", "dead" or
+    "unknown" (no network, no answer in time). Call it under `one_change`."""
+    with _signals_held() as got:
+        settle_leftover()
+        saved = saved_accounts().get(name, {})
+        uid, login = _account_id(saved), saved.get("claudeAiOauth")
+        _not_in_use(uid)
+        end = login_end(login)
+        if not whole_login(login) or (end is not None and end <= time.time()):
+            _note_dead(cfg, name, uid)
+            return "dead"
+        _fill_scratch(name, saved)
+        if not got:
+            _in_scratch(cfg, PROVE_ARGS, got)
+        what = settle_scratch()
+        if what == "dead":
+            _note_dead(cfg, name, uid)
+    return {"renewed": "good", "dead": "dead"}.get(what, "unknown")
+
+
+def _say_undecided(cfg: Config, exc: Undecided) -> None:
+    """Log it, and alert, once for each, a sign-in that may wait in the
+    scratch home."""
+    text = f"a saved sign-in couldn't be proved: {exc}"
+    if os.path.lexists(scratch_home()):
+        at = scratch_home().lstat()
+        which = f"{at.st_ino} {_digest(scratch_home() / 'began.json')}"
+        text += (f". {scratch_home()} stays, and no other is proved until it's gone; the saved "
+                 "file is as it was. Don't open the files in it. Once the sign-in is given up, "
+                 "delete the folder, the same day, and log in again with `claude-agents auth "
+                 "NAME login`")
+        st = _proofs()
+        if st["left"] != which and (not cfg.alert_cmd or send_alert(
+                cfg, None, "saved-sign-in", f"{cfg.host}: {text}.")):
+            _save_proofs({**st, "left": which})
+    log(text)
+
+
+def cmd_prove(cfg: Config, args) -> None:
+    """`prove`: finish what was left, then prove the sign-in of each account
+    of AGENTS_ROTATE that isn't in use. The supervisor runs it once a day."""
+    if not cfg.encrypted_home:
+        sys.exit("claude-agents: AGENTS_ENCRYPTED_HOME isn't set, so no sign-in is copied")
+    with one_change():
+        if cfg.rotate:  # first, so that one that can't be settled isn't tried all day
+            _save_proofs({**_proofs(), "daily": time.time()})
+        try:
+            with _signals_held():
+                settle_leftover()
+            count = {"good": 0, "dead": 0, "unknown": 0}
+            for n in cfg.rotate:
+                parts = saved_accounts().get(n)
+                if parts and _uuid(parts) != live_uuid():
+                    count[prove(cfg, n)] += 1
+        except Undecided as exc:
+            _say_undecided(cfg, exc)
+            sys.exit(EXIT_UNPROVED)
+    log("saved sign-ins not in use: {good} work, {dead} no longer do, {unknown} couldn't be "
+        "told".format(**count))
+
+
+def _prove_first(cfg: Config, name: str) -> None:
+    """Before a switch to saved account ``name`` stops anybody: exit if its
+    sign-in is dead. If that can't be told, a person's switch goes on."""
+    if not cfg.encrypted_home:
+        return
+    try:
+        what = prove(cfg, name)
+    except Undecided as exc:
+        _say_undecided(cfg, exc)
+        what = "unknown"
+        if (os.path.lexists(scratch_home())
+                and read_json(scratch_home() / "began.json").get("name") in (name, None)):
+            # The saved one may have ended with the renewal that is in there.
+            print(f"claude-agents: {name}'s newer sign-in may be in {scratch_home()}; no agent "
+                  "was stopped and nothing changed. Try again in a few minutes. If it stays so, "
+                  f"delete that folder and run `claude-agents auth {name} login`",
+                  file=sys.stderr)
+            sys.exit(EXIT_UNPROVED)
+    if what == "dead":
+        print(f"claude-agents: {name}'s saved sign-in no longer works; no agent was stopped and "
+              f"nothing changed. `claude-agents auth {name} login` signs in again",
+              file=sys.stderr)
+        sys.exit(EXIT_DEAD)
+    if what == "unknown":
+        if not sys.stdin.isatty():
+            print("claude-agents: couldn't tell whether the saved sign-in works; nothing changed",
+                  file=sys.stderr)
+            sys.exit(EXIT_UNPROVED)
+        print(f"couldn't tell whether {name}'s saved sign-in still works; switching all the same")
+
+
+def _auth_login(cfg: Config, name: str) -> None:
+    """Log in to saved account ``name`` again, in the scratch home, so that
+    no agent stops and the account in use isn't touched."""
+    if not sys.stdin.isatty() or os.environ.get("CLAUDECODE"):
+        sys.exit("claude-agents: `login` is for a person at a terminal of their own; nothing "
+                 "changed")
+    if not cfg.encrypted_home:
+        sys.exit("claude-agents: AGENTS_ENCRYPTED_HOME isn't set, so no sign-in is made here; "
+                 "nothing changed")
+    if name not in saved_accounts():
+        sys.exit(f"claude-agents: no saved account {name}")
+    try:
+        with _signals_held() as got:
+            settle_leftover()
+            uid = _account_id(saved_accounts()[name])
+            if uid and uid == live_uuid():
+                sys.exit(f"claude-agents: {name} is the account in use; `claude-agents reauth` "
+                         "renews it")
+            _not_in_use(uid)
+            _fill_scratch(name, None)
+            if not got:
+                _in_scratch(cfg, ["auth", "login"], got, person=True)
+            what = settle_scratch()
+    except Undecided as exc:
+        _say_undecided(cfg, exc)
+        sys.exit(EXIT_UNPROVED)
+    if what != "renewed":
+        sys.exit("claude-agents: " + (f"that login is another account's, not {name}'s"
+                                      if what == "other" else "no login was made")
+                 + "; the saved one is as it was")
+    print(f"logged in and saved as {name}; no agent was moved")
+    if end := login_end(saved_accounts()[name].get("claudeAiOauth")):
+        print(f"its sign-in {_end_text(end, time.time())}")
+
+
 # --- account usage ---------------------------------------------------------------------
 #
 # With AGENTS_ACCOUNTS, the supervisor reads the live account's usage every
@@ -3268,11 +3681,17 @@ FINISH_SWAP_S = 30.0  # the unit's TimeoutStopSec is 60, and stopping agents tak
 
 
 def start_switch(name: str) -> subprocess.Popen:
-    """Run `claude-agents auth NAME` as a process of its own, its output to
-    ROTATE_LOG; the supervisor goes on restarting the agents meanwhile."""
+    """Run `claude-agents auth NAME`; the supervisor goes on restarting the
+    agents meanwhile."""
+    return start_own("auth", name)
+
+
+def start_own(*args: str) -> subprocess.Popen:
+    """Run `claude-agents ARGS` as a process of its own, its output to
+    ROTATE_LOG."""
     state_dir().mkdir(parents=True, exist_ok=True)
     with open(state_dir() / ROTATE_LOG, "ab") as out:
-        return subprocess.Popen([sys.executable, os.path.abspath(__file__), "auth", name],
+        return subprocess.Popen([sys.executable, os.path.abspath(__file__), *args],
                                 stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                 start_new_session=True)
 
@@ -3300,6 +3719,15 @@ class Rotation:
         if bad := [n for n in cfg.rotate if not ACCOUNT_RE.fullmatch(n)]:
             log(f"AGENTS_ROTATE: not account names: {' '.join(bad)}; switching by itself is off")
             cfg.rotate = []
+        if cfg.rotate and not cfg.encrypted_home:
+            log("AGENTS_ROTATE needs AGENTS_ENCRYPTED_HOME=yes, as each sign-in is proved first; "
+                "switching by itself is off")
+            cfg.rotate = []
+        self.later: dict[str, float] = {}  # accounts that couldn't be proved: until when
+        self.trying = ""  # the name being switched to
+        self.why = "was used up"  # for the alert once it has
+        self.prover: subprocess.Popen | None = None
+        self.next_prove = 0.0
 
     def _load(self) -> dict:
         got = read_json(state_dir() / ROTATE_FILE)
@@ -3324,47 +3752,114 @@ class Rotation:
     def busy(self) -> bool:
         return "pending" in self._load()
 
-    def watch(self) -> None:
-        """Note how the switch under way ended, once it has."""
+    def prove(self, now: float) -> None:
+        """Once a day, and when a sign-in was left in the scratch home, run
+        `claude-agents prove` as a process of its own."""
+        if not self.cfg.encrypted_home or now < self.next_prove:
+            return
+        if self.prover is not None and self.prover.poll() is None:
+            return
+        # One that couldn't be settled is a person's to look at.
+        left = (os.path.lexists(scratch_home())
+                and (self.prover is None or self.prover.returncode != EXIT_UNPROVED))
+        due = bool(self.cfg.rotate) and now - _proofs()["daily"] >= PROVE_EVERY_S
+        if not (left or due) or self.busy() or change_running():
+            return
+        self.next_prove = now + PROVE_RETRY_S
+        try:
+            self.prover = start_own("prove")
+        except OSError as exc:
+            log(f"could not start the proof of the saved sign-ins: {exc}")
+
+    def watch(self) -> bool:
+        """Note how the switch under way ended, once it has; whether another
+        account should be tried at once."""
         st = self._load()
         if "pending" not in st:
-            return
+            return False
         if self.proc is not None:
             if (code := self.proc.poll()) is None:
-                return
+                return False
+            if code in PROOF_STOPPED:
+                self._not_begun(st)
+                return False
             if code == EXIT_BUSY:
                 self.proc = None
                 del st["pending"]
                 self._save(st)
                 log("rotation: a person's change was under way; not switching")
-                return
+                return False
+            if code in (EXIT_DEAD, EXIT_UNPROVED):  # before any agent was stopped
+                self.proc = None
+                del st["pending"]
+                self._save(st)
+                if code == EXIT_UNPROVED:
+                    self.later[self.trying] = time.time() + PROVE_LATER_S
+                log(f"rotation: {self.trying}'s saved sign-in "
+                    + ("no longer works" if code == EXIT_DEAD else "couldn't be proved")
+                    + "; nothing was stopped")
+                return True
             ok, how = code == 0, f"`auth` exited {code}; see {state_dir() / ROTATE_LOG}"
         else:  # the supervisor was restarted during it
             if change_running():
-                return
+                return False
             ok, how = switched_at() >= st["pending"], "a restart of the supervisor cut it off"
+            if not ok and not self._agents_stopped(st["pending"]):
+                self._not_begun(st)
+                return False
+        if not ok:
+            self._failed(st, how)
+            return False
         self.proc = None
         del st["pending"]
-        if not ok:
-            st["failed"] = time.time()
         self._save(st)
-        if ok:
-            log(f"rotation: switched to {account_name(live_uuid())}")
-            return
+        log(f"rotation: switched to {account_name(live_uuid())}")
+        send_alert(self.cfg, None, "rotate",
+                   f"{self.cfg.host}: the Claude account in use {self.why}; every agent "
+                   "was changed to the next account")
+        return False
+
+    def _failed(self, st: dict, how: str) -> None:
+        self.proc = None
+        del st["pending"]
+        st["failed"] = time.time()
+        self._save(st)
         log(f"rotation: the switch failed ({how}); no more until a person has switched")
         send_alert(self.cfg, None, "rotate-failed",
                    f"{self.cfg.host}: the change to the next Claude account failed, and agents "
                    "may be waiting. No more changes by itself until a person has run "
                    "`claude-agents auth NAME` or `claude-agents reauth` there.")
 
+    def _not_begun(self, st: dict) -> None:
+        self.proc = None
+        del st["pending"]
+        self._save(st)
+        log("rotation: the switch was ended before any agent was stopped")
+
+    def _agents_stopped(self, since: float) -> bool:
+        """Whether a switch begun at ``since`` and cut off had got to the
+        agents: `mark_switching` comes just before, and goes at its end."""
+        try:
+            return (state_dir() / SWITCHING_FILE).stat().st_mtime >= since
+        except OSError:
+            return False
+
     def finish_swap(self) -> None:
-        """When the supervisor stops: let a switch under way get past the
-        stopping of agents and the swap of the login, since whatever is left
-        in the unit is killed. The agents resume at the next start."""
-        began, end = self._load().get("pending", 0), time.monotonic() + FINISH_SWAP_S
-        while (self.proc is not None and self.proc.poll() is None
-               and switched_at() < began and time.monotonic() < end):
+        """When the supervisor stops, since whatever is left in the unit is
+        killed: end a proof, which puts the sign-in back first, and let a
+        switch that is past its proof get past the stopping of agents and the
+        swap of the login. The agents resume at the next start."""
+        st = self._load()
+        began, end = st.get("pending", 0), time.monotonic() + FINISH_SWAP_S
+        for p in (self.proc, self.prover):
+            if p is not None and p.poll() is None:
+                p.send_signal(STOP_PROOF)
+        while time.monotonic() < end and (
+                (self.proc is not None and self.proc.poll() is None and switched_at() < began)
+                or (self.prover is not None and self.prover.poll() is None)):
             time.sleep(0.2)
+        if self.proc is not None and self.proc.poll() in PROOF_STOPPED and "pending" in st:
+            self._not_begun(st)
 
     def _seen(self, st: dict, uid: str, windows: list[Window], now: float) -> None:
         """Note what a read of account ``uid`` says."""
@@ -3404,6 +3899,11 @@ class Rotation:
                 passed.append(f"{n} (not saved)")
             elif end is not None and end <= now:
                 passed.append(f"{n} (its sign-in {_end_text(end, now)})")
+            elif is_dead(n, login):
+                passed.append(f"{n} (its saved sign-in no longer works)")
+            elif self.later.get(n, 0) > now:
+                passed.append(f"{n} (its saved sign-in couldn't be proved just now)")
+                free.append(self.later[n])
             elif up and up[1] > now:
                 passed.append(f"{n} (used up until {_clock_text(up[1])})")
                 free.append(up[1])
@@ -3461,17 +3961,15 @@ class Rotation:
                 self.said.add("none-alert")
             return
         self.said.clear()
-        log(f"rotation: {what}; switching to {name}{over}")
+        log(f"rotation: {what}; switching to {name}, if its sign-in works{over}")
+        self.trying, self.why = name, f"has used up {PLAN_WINDOWS[window]}"
         st["pending"] = time.time()
         self._save(st)
         try:
             self.proc = start_switch(name)
         except OSError as exc:
             log(f"rotation: could not start the switch: {exc}")
-            return  # `watch` reports it
-        send_alert(self.cfg, None, "rotate",
-                   f"{self.cfg.host}: the Claude account in use has used up "
-                   f"{PLAN_WINDOWS[window]}; changing every agent to the next account")
+            self._failed(st, "it could not start")
 
 
 class UsageWatch:
@@ -3580,10 +4078,12 @@ class UsageWatch:
         limit isn't one of them); the push then says 2, at the limit.
         ``sign_in``: some agent's screen asks for a new sign-in; None while
         the screens can't say yet, and then the account isn't changed."""
+        now = self.clock()
+        self.rotation.prove(now)
         if not self.cfg.accounts and not self.cfg.push_url and not self.cfg.rotate:
             return
-        self.rotation.watch()
-        now = self.clock()
+        if self.rotation.watch():
+            self.next_read = 0.0
         if now < self.next_read:
             return
         self.next_read = now + USAGE_EVERY_S
@@ -3797,21 +4297,25 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--wait", type=float, default=60.0,
                    help="seconds to wait for the supervisor to start it (0: don't)")
     sub.add_parser("reauth")
+    sub.add_parser("prove")
     p = sub.add_parser("auth")
     p.add_argument("name", nargs="?")
-    p.add_argument("action", nargs="?", choices=("force", "adopt", "delete"),
+    p.add_argument("action", nargs="?", choices=("force", "adopt", "login", "delete"),
                    help="force: log in afresh as NAME, ignoring its saved login; "
                         "adopt: also move agents whose last account was never saved; "
+                        "login: log in to saved account NAME again, moving no agent; "
                         "delete: delete NAME's saved login, switching nothing")
     args = ap.parse_args(argv)
     cfg = load_config()
+    if args.cmd in ("auth", "prove"):
+        signal.signal(STOP_PROOF, signal.SIG_IGN)
     if args.cmd == "run":
         Supervisor(cfg).run()
     else:
         {"list": cmd_list, "attach": cmd_attach, "new": cmd_new, "fork": cmd_fork,
          "rename": cmd_rename, "restart": cmd_restart, "recover": cmd_recover, "stop": cmd_stop, "start": cmd_start,
          "retire": cmd_retire, "revive": cmd_revive, "adopt": cmd_adopt, "auth": cmd_auth,
-         "reauth": cmd_reauth}[args.cmd](cfg, args)
+         "reauth": cmd_reauth, "prove": cmd_prove}[args.cmd](cfg, args)
 
 
 if __name__ == "__main__":
