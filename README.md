@@ -363,6 +363,18 @@ Remote Control.
 An agent found at the dialog outside a switch is stopped and reported
 (`account-dialog`), never answered.
 
+**An agent moved here from another host** last ran under that host's
+account. Copy its worktree and conversation, and last its JSON, with
+`"stopped": true`, `"moved_from": "<the other host>"` and the `account` and
+`account_org` it has there. Then `claude-agents start NAME --moved` lets
+this one agent go on under this host's account: it records the account and
+writes the same approval as `auth`. It refuses, and changes nothing, unless
+the agent is stopped and has all of that and its conversation. No sign-in
+changes and nobody else restarts. Claude Code knows no narrower approval
+than these two accounts on the whole host; every other agent is still held
+by its own record, and one with `moved_from` but no `account` is held too.
+`moved_from` is dropped, so it works once per move.
+
 **An account that was never saved.** Approving a move needs the old
 account's two IDs, not its login. Each agent's JSON keeps them (`account`
 and `account_org`), so `auth` can move an agent whose account was changed by

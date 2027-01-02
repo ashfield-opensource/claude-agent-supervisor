@@ -13,7 +13,8 @@ session ID, which never changes:
     <session-id>.json       its name (kept in step with the session's own
                             name, so a rename anywhere shows up here) and
                             what the supervisor notes: stopped, a fork to
-                            start, where it was adopted from; "model" and
+                            start, where it was adopted from, the host it
+                            was moved from ("moved_from"); "model" and
                             "env" (environment over config.env's) are its own
     <session-id>.worktree   where it works: a directory, a git worktree, or a
                             symlink to one anywhere
@@ -33,6 +34,8 @@ Commands take an agent's name, its session ID, or an unambiguous ID prefix::
     claude-agents rename AGENT NAME
     claude-agents restart AGENT             stop it cleanly; the supervisor resumes it
     claude-agents stop AGENT / start AGENT  pause an agent / let it run again
+    claude-agents start AGENT --moved       let an agent moved here from another host go on
+                                            under this host's Claude account
     claude-agents retire AGENT              stop it and move it to AGENTS_ROOT/.retired
     claude-agents revive AGENT              move it back; it resumes its conversation
     claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--replace]
@@ -1145,11 +1148,16 @@ class Supervisor:
     def _account_ok(self, agent: Agent, account: str | None) -> bool:
         """Whether the agent may start under the live account. Each agent
         records the account it last started under; one that differs is
-        held, with one alert, until `auth` moves it (that is the only
-        place an agent moves between accounts). Claude Code asks too, but
+        held, with one alert, until `auth` moves it (that and
+        `start --moved`, for one agent brought from another host, are the
+        only places an agent moves between accounts). Claude Code asks too, but
         its "don't ask again" is kept per host, so the guard is ours."""
         recorded = agent.meta.get("account")
-        if not account or recorded in (None, account):
+        # Brought from another host without the account it ran under there:
+        # the approval for that move may be on this host already, for an
+        # agent moved earlier, and then Claude Code wouldn't ask either.
+        unknown = recorded is None and bool(agent.meta.get("moved_from"))
+        if not account or (recorded in (None, account) and not unknown):
             self.account_held.discard(agent.sid)
             if account and not (recorded and agent.meta.get("account_org")):
                 # With its organization, `auth` can approve a move from this
@@ -1175,7 +1183,11 @@ class Supervisor:
         ``account``: what ``name`` (default `account_name`) calls the two,
         and the command that moves it."""
         name = name or account_name
-        was, now = name(agent.meta["account"]), name(account)
+        if (recorded := agent.meta.get("account")) is None:
+            return ("an account its record doesn't name", name(account),
+                    "its record has the \"account\" and \"account_org\" of the host it was moved "
+                    "from, and `claude-agents start NAME --moved`")
+        was, now = name(recorded), name(account)
         if old_login(agent, saved_accounts()) is None:
             return was, now, ("`claude-agents auth NAME adopt` moves it (that account was never "
                               "saved here: see \"An account that was never saved\" in the README)")
@@ -1721,8 +1733,47 @@ def cmd_stop(cfg: Config, args) -> None:
 
 def cmd_start(cfg: Config, args) -> None:
     a = resolve(cfg, args.agent)
+    if getattr(args, "moved", False):
+        with one_change():
+            _let_moved_go_on(cfg, a)
     a.update(stopped=None)
     print(f"{a.name} will be started within {cfg.poll:.0f}s, resuming its conversation.")
+
+
+def _let_moved_go_on(cfg: Config, a: Agent) -> None:
+    """`start AGENT --moved`: let one agent that was moved here from another
+    host go on under this host's account, as `auth` lets an agent go on after
+    a switch: approve that move of accounts to Claude Code and record the new
+    account. Exits, with nothing changed, unless it is such an agent. No
+    dialog is answered: one that comes up all the same is the guard's."""
+    def refuse(why: str) -> typing.NoReturn:
+        sys.exit(f"claude-agents: {a.name} {why}; nothing changed")
+
+    if not a.meta.get("stopped"):
+        refuse("isn't stopped")
+    if (p := pane(a.sid)) and not p.dead:
+        refuse("still runs")
+    if not a.meta.get("moved_from"):
+        refuse("has no \"moved_from\" in its record, so it wasn't moved here from another host")
+    if not has_transcript(a.real, a.sid):
+        refuse("has no conversation here, so it would start a new one")
+    live = live_account()
+    if live is None or live_org(_uuid(live)) is None:
+        refuse("can't go on: this host's Claude account isn't known")
+    was, old = a.meta.get("account"), old_login(a, saved_accounts())
+    if was == _uuid(live):
+        refuse("last ran under this host's account already; start it without --moved")
+    if old is None:
+        refuse("has no \"account\" and \"account_org\" in its record, the account it last ran "
+               "under on the other host")
+    if not approve_move_kept(old, live):
+        sys.exit(f"claude-agents: the approval for {a.name} didn't stay in ~/.claude.json, which "
+                 "running sessions write too; it stays stopped. Try again")
+    host = str(a.meta["moved_from"])
+    a.update(account=_uuid(live), account_org=live_org(_uuid(live)), moved_from=None)
+    print(f"{a.name}, moved here from {host}, goes on under {account_name(_uuid(live))} instead "
+          f"of {account_name(was)}; Claude Code keeps that approval for these two accounts on "
+          "the whole host")
 
 
 def cmd_recover(cfg: Config, _args) -> None:
@@ -2015,17 +2066,41 @@ def _login_key(parts: dict) -> str:
     return f"login:{acct.get('accountUuid', '')}:{acct.get('organizationUuid', '')}"
 
 
-def approve_move(old: dict, new: dict) -> None:
+def approve_move(old: dict, new: dict) -> bool:
     """Tell Claude Code that sessions started under account ``old``
-    may resume under saved account ``new``: the setting its "don't ask
-    again" answer writes to ~/.claude.json. Only `auth` calls this, for its
-    own switch, so no session ever waits at that dialog."""
+    may resume under account ``new``: the setting its "don't ask again"
+    answer writes to ~/.claude.json. Only `auth` calls this, for its own
+    switch, and `start --moved`, so no session ever waits at that dialog.
+    Writes nothing, and returns False, when the file can't be read whole:
+    it holds the login's account too, which mustn't be lost."""
     conf_p = _live_files()[0]
     conf = read_json(conf_p)
+    if not isinstance(conf.get("oauthAccount"), dict):
+        return False
     moves = conf.get(MOVES_KEY) if isinstance(conf.get(MOVES_KEY), dict) else {}
     moves[f"{_login_key(old)}>{_login_key(new)}"] = True
     conf[MOVES_KEY] = moves
     _write_600(conf_p, conf)
+    return True
+
+
+APPROVAL_TRIES, APPROVAL_S = 3, 2.0
+
+
+def approve_move_kept(old: dict, new: dict) -> bool:
+    """`approve_move` while other sessions run, which write ~/.claude.json
+    too and may put back what they read before: whether the approval is
+    still there after APPROVAL_S, in one of APPROVAL_TRIES tries."""
+    key = f"{_login_key(old)}>{_login_key(new)}"
+    for _ in range(APPROVAL_TRIES):
+        written = approve_move(old, new)
+        time.sleep(APPROVAL_S)
+        if not written:
+            continue
+        moves = read_json(_live_files()[0]).get(MOVES_KEY)
+        if isinstance(moves, dict) and moves.get(key) is True:
+            return True
+    return False
 
 
 def forget_moves(uid: str) -> int:
@@ -4247,7 +4322,12 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("list")
     sub.add_parser("recover")
     for name in ("attach", "restart", "stop", "start", "retire", "revive"):
-        sub.add_parser(name).add_argument("agent")
+        p = sub.add_parser(name)
+        p.add_argument("agent")
+        if name == "start":
+            p.add_argument("--moved", action="store_true",
+                           help="a stopped agent that was moved here from another host: let it "
+                                "go on under this host's Claude account")
     p = sub.add_parser("new")
     p.add_argument("name")
     g = p.add_mutually_exclusive_group()

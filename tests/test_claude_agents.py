@@ -1442,6 +1442,124 @@ def test_an_account_changed_by_hand_can_be_moved_from_unsaved(auth_home: Path) -
         assert (meta["account"], meta["account_org"]) == ("uuid-b", "org-b")
 
 
+def _moved_here(home: Path, monkeypatch):
+    """An agent copied from another host, stopped; the live account is uuid-b."""
+    monkeypatch.setattr(ca.time, "sleep", lambda s: None)
+    monkeypatch.setattr(ca, "pane", lambda sid: None)
+    monkeypatch.setattr(ca, "has_transcript", lambda real, sid: True)
+    _login(home, "uuid-b", "tok")
+    conf = ca.read_json(ca._live_files()[0])
+    conf["oauthAccount"]["organizationUuid"] = "org-b"
+    ca._live_files()[0].write_text(json.dumps(conf))
+    a = _agent(home, "mover")
+    a.update(stopped=True, moved_from="host2", account="uuid-a", account_org="org-a")
+    return _cfg(home), a
+
+
+def test_a_moved_agent_goes_on_under_this_hosts_account(auth_home: Path, monkeypatch,
+                                                        capsys) -> None:
+    cfg, a = _moved_here(auth_home, monkeypatch)
+    other = _agent(auth_home, "other")
+    other.update(account="uuid-a", account_org="org-a")
+    ca.cmd_start(cfg, argparse.Namespace(agent="mover", moved=True))
+    meta = ca.read_json(a.json_path)
+    assert (meta["account"], meta["account_org"]) == ("uuid-b", "org-b")
+    assert "stopped" not in meta and "moved_from" not in meta
+    conf = ca.read_json(ca._live_files()[0])
+    assert conf[ca.MOVES_KEY] == {"login:uuid-a:org-a>login:uuid-b:org-b": True}
+    assert conf["other"] == "kept"
+    assert "moved here from host2" in capsys.readouterr().out
+    # The approval is the host's, but the guard goes by each agent's record.
+    sup = ca.Supervisor(cfg)
+    assert sup._account_ok(ca.resolve(cfg, "mover"), "uuid-b")
+    assert not sup._account_ok(ca.resolve(cfg, "other"), "uuid-b")
+
+
+@pytest.mark.parametrize("change,why", [
+    ({"stopped": None}, "isn't stopped"),
+    ({"moved_from": None}, "moved_from"),
+    ({"account_org": None}, "account_org"),
+    ({"account": None}, "account_org"),
+    ({"account": "uuid-b", "account_org": "org-b"}, "already"),
+])
+def test_start_moved_refuses_any_other_agent(auth_home: Path, monkeypatch, change, why) -> None:
+    cfg, a = _moved_here(auth_home, monkeypatch)
+    a.update(**change)
+    before = a.json_path.read_text(), ca._live_files()[0].read_text()
+    with pytest.raises(SystemExit, match=why):
+        ca.cmd_start(cfg, argparse.Namespace(agent="mover", moved=True))
+    assert (a.json_path.read_text(), ca._live_files()[0].read_text()) == before
+
+
+@pytest.mark.parametrize("name,value,why", [
+    ("has_transcript", lambda real, sid: False, "no conversation"),
+    ("pane", lambda sid: argparse.Namespace(dead=False), "still runs"),
+    ("live_account", lambda: None, "isn't known"),
+])
+def test_start_moved_refuses_when_the_host_isnt_ready(auth_home: Path, monkeypatch,
+                                                      name, value, why) -> None:
+    cfg, a = _moved_here(auth_home, monkeypatch)
+    monkeypatch.setattr(ca, name, value)
+    before = a.json_path.read_text(), ca._live_files()[0].read_text()
+    with pytest.raises(SystemExit, match=why):
+        ca.cmd_start(cfg, argparse.Namespace(agent="mover", moved=True))
+    assert (a.json_path.read_text(), ca._live_files()[0].read_text()) == before
+
+
+def test_start_moved_leaves_it_stopped_if_the_approval_doesnt_stay(auth_home: Path,
+                                                                  monkeypatch) -> None:
+    cfg, a = _moved_here(auth_home, monkeypatch)
+    conf_p = ca._live_files()[0]
+    before = conf_p.read_text()
+    # A running session writes back what it read before.
+    monkeypatch.setattr(ca.time, "sleep", lambda s: conf_p.write_text(before))
+    with pytest.raises(SystemExit, match="didn't stay"):
+        ca.cmd_start(cfg, argparse.Namespace(agent="mover", moved=True))
+    meta = ca.read_json(a.json_path)
+    assert meta["stopped"] and meta["account"] == "uuid-a" and meta["moved_from"] == "host2"
+
+
+def test_a_moved_agent_without_its_old_account_is_held(auth_home: Path, monkeypatch) -> None:
+    cfg, a = _moved_here(auth_home, monkeypatch)
+    ca.cmd_start(cfg, argparse.Namespace(agent="mover", moved=True))  # the host has the approval
+    second = _agent(auth_home, "second")
+    second.update(stopped=True, moved_from="host2")
+    ca.cmd_start(cfg, argparse.Namespace(agent="second", moved=False))
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    sup = ca.Supervisor(_cfg(auth_home, alert_cmd="true", host="host1"))
+    for _ in range(2):
+        assert not sup._account_ok(ca.resolve(cfg, "second"), "uuid-b")
+    assert len(alerts.sent) == 1 and "--moved" in alerts.sent[0][1]
+    assert "account" not in ca.read_json(second.json_path)
+
+
+def test_an_unreadable_configuration_is_never_replaced(auth_home: Path, monkeypatch) -> None:
+    cfg, a = _moved_here(auth_home, monkeypatch)
+    conf_p = ca._live_files()[0]
+    live, whole = ca.live_account(), conf_p.read_text()
+    monkeypatch.setattr(ca, "live_account", lambda: live)
+    monkeypatch.setattr(ca, "live_org", lambda uid: "org-b")
+    conf_p.write_text(whole[:20])  # half written at the moment we read it
+    with pytest.raises(SystemExit, match="didn't stay"):
+        ca.cmd_start(cfg, argparse.Namespace(agent="mover", moved=True))
+    assert conf_p.read_text() == whole[:20]
+    assert ca.read_json(a.json_path)["stopped"]
+    # Whole again at the second try.
+    monkeypatch.setattr(ca.time, "sleep", lambda s: (
+        conf_p.write_text(whole) if conf_p.read_text() == whole[:20] else None))
+    ca.cmd_start(cfg, argparse.Namespace(agent="mover", moved=True))
+    conf = ca.read_json(conf_p)
+    assert conf["oauthAccount"]["accountUuid"] == "uuid-b" and conf[ca.MOVES_KEY]
+
+
+def test_a_plain_start_approves_nothing(auth_home: Path, monkeypatch) -> None:
+    cfg, a = _moved_here(auth_home, monkeypatch)
+    ca.cmd_start(cfg, argparse.Namespace(agent="mover", moved=False))
+    assert ca.MOVES_KEY not in ca.read_json(ca._live_files()[0])
+    assert not ca.Supervisor(cfg)._account_ok(ca.resolve(cfg, "mover"), "uuid-b")
+
+
 def test_the_supervisor_holds_an_agent_whose_account_moved(auth_home: Path, monkeypatch) -> None:
     cfg = _cfg(auth_home, alert_cmd="true", host="host1")
     _saved(auth_home, "second", "uuid-b")
