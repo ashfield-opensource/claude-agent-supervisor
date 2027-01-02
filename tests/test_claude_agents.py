@@ -2739,6 +2739,31 @@ def test_windows_are_logged_on_a_change_of_state_and_unknown_names_once(
     assert "usage: state 2: five_hour 100%" in capsys.readouterr().out
 
 
+def test_windows_are_logged_as_they_fill_near_the_limit_and_hourly_otherwise(
+        auth_home: Path, monkeypatch, capsys) -> None:
+    w, _, clock, usage = _pusher(auth_home, monkeypatch)
+    _login(auth_home, "uuid-a", "tok-a")
+
+    def lines(week: float | None, n: int = 1) -> int:
+        usage["windows"] = None if week is None else _w((week, None))
+        capsys.readouterr()
+        for _ in range(n):
+            _tick(w, clock)
+        return capsys.readouterr().out.count("usage: state")
+
+    alert = w.cfg.alert_at
+    assert lines(10.0) == 1
+    hour = round(ca.USAGE_LOG_EVERY_S / ca.USAGE_EVERY_S)
+    assert lines(alert - 2, hour - 1) == 0  # ok: a rise alone isn't logged
+    assert lines(alert - 2) == 1            # an hour after the last line
+    assert lines(alert) == 1                # near
+    assert lines(alert + 0.5, 2) == 0
+    assert lines(alert + 1.0, 2) == 1       # a whole percent since the last line
+    assert lines(alert + 1.0, hour) == 1
+    assert lines(None, 3 * hour) == 1       # failed reads: once, never repeated
+    assert lines(100.0, 2) == 1
+
+
 def test_the_alert_says_when_work_runs_on_usage_credits(rot) -> None:
     r, alerts, clock, usage = rot()
     usage["windows"] = _w((100.0, None)) + [ca.Window("extra_usage", 40.0, None, True)]

@@ -3503,6 +3503,11 @@ def _auth_login(cfg: Config, name: str) -> None:
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_BETA = "oauth-2025-04-20"
 USAGE_EVERY_S = 300.0
+# The windows are logged on every change of state, and in between at least
+# this often; near the limit, also whenever a plan window moved by a percent,
+# so that the log shows how fast it fills and how long is left.
+USAGE_LOG_EVERY_S = 3600.0
+USAGE_LOG_STEP = 1.0
 # How long reads may fail before one "usage unknown" alert: at the second
 # failed read in a row. It doesn't depend on any wording on a screen, so it is
 # the second sign of a lost login.
@@ -4044,6 +4049,8 @@ class UsageWatch:
         self.last_push = float("-inf")
         self.unknown_since: float | None = None
         self.last_state: int | None = None  # the state last logged
+        # When the windows were last logged, and each plan window's level then.
+        self.windows_logged: tuple[float, dict[str, float]] = (0.0, {})
         self.last_read: tuple[float, list[Window]] | None = None  # the last good read
         # The plan window (as pushed) and its reset that a screen's limit was
         # last put down to, kept for SCREEN_RESET_GRACE_S past that reset.
@@ -4158,7 +4165,7 @@ class UsageWatch:
         if windows is not None and not expired:
             self.last_read = (now, windows)
         usage = assess_usage(windows, self.cfg.alert_at, self._marks(windows, now))
-        self._log_windows(windows, usage, expired)
+        self._log_windows(now, windows, usage, expired)
         self.rotation.step(now, None if expired else windows, expired, sign_in)
         window = PUSH_WINDOWS.get(usage.window) if usage.state in (1, 2) else None
         resets = usage.window_resets
@@ -4293,17 +4300,30 @@ class UsageWatch:
                 if w.name != CREDITS_WINDOW and w.resets is not None and w.resets <= now
                 else w for w in windows]
 
-    def _log_windows(self, windows: list[Window] | None, usage: Usage,
+    def _log_due(self, now: float, levels: dict[str, float], usage: Usage,
+                 expired: bool) -> bool:
+        """Whether the windows go into the log again with the state unchanged:
+        only figures just read, never a failed read or an expired token's."""
+        if expired or usage.state == 3:
+            return False
+        at, was = self.windows_logged
+        return now - at >= USAGE_LOG_EVERY_S or usage.state == 1 and any(
+            abs(used - was.get(name, 0.0)) >= USAGE_LOG_STEP for name, used in levels.items())
+
+    def _log_windows(self, now: float, windows: list[Window] | None, usage: Usage,
                      expired: bool = False) -> None:
-        """Log every window when the state changes, and each unknown name once."""
+        """Log every window when the state changes or _log_due says so, and
+        each unknown name once."""
         for w in windows or ():
             if (w.name not in PLAN_WINDOWS and w.name != CREDITS_WINDOW
                     and w.name not in MODEL_WINDOWS):
                 self._log_once(f"window {w.name}",
                                f"usage: window {w.name!r} isn't known; it doesn't count")
-        if usage.state == self.last_state:
+        levels = {w.name: w.used for w in windows or () if w.name in PLAN_WINDOWS}
+        if usage.state == self.last_state and not self._log_due(now, levels, usage, expired):
             return
         self.last_state = usage.state
+        self.windows_logged = (now, levels)
         if windows is None:
             log(f"usage: state {usage.state} (the read failed)")
         elif usage.state == 3:
